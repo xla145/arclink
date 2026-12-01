@@ -1,5 +1,7 @@
 // Imported only behind import.meta.env.DEV in main.tsx. Never used as a runtime fallback.
 import type { Bridge } from "./bridge";
+import type { ControllerBridge } from "./controllerBridge";
+import type { ControllerDevice } from "./controllerTypes";
 import type { Snapshot, ThreadSnapshot } from "./types";
 
 export function previewBridge(state: string): Bridge {
@@ -148,5 +150,140 @@ export function previewBridge(state: string): Bridge {
     retry: unavailable,
     hide: unavailable,
     exit: unavailable,
+  };
+}
+
+export function previewControllerBridge(state: string): ControllerBridge {
+  const unavailable = async (): Promise<never> => {
+    throw { code: "preview", message: "这是界面预览，操作不会修改远程连接。" };
+  };
+  const empty =
+    state === "empty" ||
+    state === "console-empty" ||
+    state === "console-pair";
+  const devices: ControllerDevice[] = empty
+    ? []
+    : [
+        {
+          device_id: "preview-mac-1",
+          endpoint_id: "preview-endpoint-1",
+          name: "Mac Studio（办公室）",
+          relay_url: null,
+          paired_at: new Date().toISOString(),
+          last_seen: new Date().toISOString(),
+          state: "connected",
+          path_kind: "direct",
+        },
+        {
+          device_id: "preview-mac-2",
+          endpoint_id: "preview-endpoint-2",
+          name: "MacBook Pro 16",
+          relay_url: null,
+          paired_at: new Date().toISOString(),
+          last_seen: new Date(Date.now() - 3600000).toISOString(),
+          state: "disconnected",
+          path_kind: null,
+        },
+      ];
+  const sampleThread: ThreadSnapshot = {
+    environment_id: "preview-env",
+    sequence: "1",
+    thread: {
+      id: "preview-thread-1",
+      project_id: "preview-proj-1",
+      provider_id: "codex",
+      title: "检查桌面端控制台布局",
+      cwd: "/Users/demo/arclink",
+      status: "idle",
+      revision: "1",
+      created_at: "now",
+      updated_at: "now",
+    },
+    messages: [
+      {
+        id: "m1",
+        thread_id: "preview-thread-1",
+        run_id: "r1",
+        client_message_id: "c1",
+        role: "user",
+        content: { text: "帮我检查 320×480 弹窗的滚动条问题。" },
+        revision: "1",
+      },
+      {
+        id: "m2",
+        thread_id: "preview-thread-1",
+        run_id: "r1",
+        client_message_id: null,
+        role: "assistant",
+        content: {
+          text: "已排查完成：窄窗口下已切换为单栏层级导航，只保留当前视图的单一滚动容器。",
+          provider_id: "codex",
+        },
+        revision: "1",
+      },
+    ],
+    runs: [],
+    approvals: [],
+    has_older_messages: false,
+  };
+  return {
+    listDevices: async () => devices,
+    pair: unavailable,
+    pairByCode: unavailable,
+    removeDevice: unavailable,
+    renameDevice: unavailable,
+    connect: unavailable,
+    disconnect: unavailable,
+    systemInfo: unavailable,
+    listAgents: unavailable,
+    listAgentProjects: unavailable,
+    listAgentModels: unavailable,
+    listDirectory: unavailable,
+    createDirectory: unavailable,
+    listGitBranches: unavailable,
+    prepareWorkspace: unavailable,
+    describeEnvironment: async () => ({
+      environment_id: "preview-env",
+      capabilities: ["managed_execution_v1", "managed_claude_v1"],
+    }),
+    listProjects: async () =>
+      empty
+        ? []
+        : [
+            {
+              id: "preview-proj-1",
+              name: "arclink-desktop",
+              canonical_root: "/Users/demo/workspace/arclink-desktop",
+              created_at: "now",
+              updated_at: "now",
+            },
+          ],
+    createProject: unavailable,
+    listThreads: async () => (empty ? [] : [sampleThread.thread]),
+    createThread: unavailable,
+    threadSnapshot: async () => sampleThread,
+    threadWait: async () => {
+      await new Promise((resolve) => setTimeout(resolve, 20000));
+      return {
+        environment_id: "preview-env",
+        thread_id: "preview-thread-1",
+        sequence: "1",
+        events: [],
+        has_more: false,
+      };
+    },
+    threadHistory: unavailable,
+    threadSend: unavailable,
+    threadInterrupt: unavailable,
+    threadApproval: unavailable,
+    threadSetProvider: unavailable,
+    listProcesses: unavailable,
+    startProcess: unavailable,
+    stopProcess: unavailable,
+    attachIo: unavailable,
+    writeStdin: unavailable,
+    detachIo: unavailable,
+    subscribe: async () => () => {},
+    subscribeIo: async () => () => {},
   };
 }

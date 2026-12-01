@@ -928,26 +928,30 @@ export function ConsoleView({
             <div className="console-tab-bar">
               <div className="console-tab-list" role="tablist">
                 {tabs.map((tab) => (
-                  <button
+                  <div
                     key={tab.id}
-                    type="button"
-                    role="tab"
-                    aria-selected={tab.id === activeTabId}
                     className={`console-tab ${tab.id === activeTabId ? "active" : ""}`}
-                    onClick={() => switchTab(tab.id)}
                     title={tab.label}
                   >
-                    {active(tab.status) && <span className="status-dot connecting" />}
-                    <span className="console-tab-label">{tab.label}</span>
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={tab.id === activeTabId}
+                      className="console-tab-trigger"
+                      onClick={() => switchTab(tab.id)}
+                    >
+                      {active(tab.status) && <span className="status-dot connecting" />}
+                      <span className="console-tab-label">{tab.label}</span>
+                    </button>
                     <button
                       type="button"
                       className="console-tab-close"
                       aria-label={`关闭 ${tab.label}`}
-                      onClick={(e) => { e.stopPropagation(); closeTab(tab.id); }}
+                      onClick={() => closeTab(tab.id)}
                     >
                       <Icon name="close" size={10} />
                     </button>
-                  </button>
+                  </div>
                 ))}
               </div>
               <button

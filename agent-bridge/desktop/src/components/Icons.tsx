@@ -9,6 +9,10 @@ export function Icon({
     | "settings"
     | "close"
     | "phone"
+    | "laptop"
+    | "folder"
+    | "chat"
+    | "chevron"
     | "arrow"
     | "check"
     | "alert"
@@ -33,6 +37,19 @@ export function Icon({
         <path d="M6.5 12h3" />
       </>
     ),
+    laptop: (
+      <>
+        <rect x="2.5" y="3" width="11" height="8" rx="1.5" />
+        <path d="M1.5 13h13" />
+      </>
+    ),
+    folder: (
+      <path d="M2 4.5A1.5 1.5 0 0 1 3.5 3h2.6l1.4 1.5h5A1.5 1.5 0 0 1 14 6v5.5a1.5 1.5 0 0 1-1.5 1.5h-9A1.5 1.5 0 0 1 2 11.5v-7Z" />
+    ),
+    chat: (
+      <path d="M3 4.5A1.5 1.5 0 0 1 4.5 3h7A1.5 1.5 0 0 1 13 4.5v5A1.5 1.5 0 0 1 11.5 11H7l-2.8 2V11h-.2A1.5 1.5 0 0 1 3 9.5v-5Z" />
+    ),
+    chevron: <path d="m6.5 3.5 4.5 4.5-4.5 4.5" />,
     arrow: <path d="m9.5 3-5 5 5 5" />,
     check: <path d="m3.5 8 3 3 6-6" />,
     alert: (

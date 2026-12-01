@@ -35,7 +35,7 @@ export function EmptyState({
   title: string;
   description: string;
   children?: ReactNode;
-  icon?: "phone" | "terminal";
+  icon?: "phone" | "terminal" | "laptop" | "folder" | "chat" | "link";
 }) {
   return (
     <div className="empty-state">
