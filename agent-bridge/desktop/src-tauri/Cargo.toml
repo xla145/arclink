@@ -15,6 +15,9 @@ tauri-build = { version = "2", features = [] }
 [dependencies]
 bridge-network = { path = "../../crates/bridge-network" }
 agentd = { path = "../../crates/agentd" }
+agent-bridge-client = { path = "../../crates/agent-bridge-client" }
+uuid = { workspace = true }
+chrono = { workspace = true }
 # Transparent rounded WebViews on macOS require private APIs: local distribution, not Mac App Store.
 tauri = { version = "2", features = ["tray-icon", "image-png", "macos-private-api"] }
 tauri-plugin-single-instance = "2"
@@ -29,6 +32,7 @@ tokio.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 iroh.workspace = true
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
 
 tempfile.workspace = true
 

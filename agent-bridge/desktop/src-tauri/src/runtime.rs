@@ -189,6 +189,7 @@ pub async fn request_shutdown(app: AppHandle, confirmed: bool) -> Result<()> {
         return Ok(());
     }
     stop_owned_host(&app).await?;
+    crate::controller::shutdown(&app).await;
     state.exit_allowed.store(true, Ordering::SeqCst);
     app.exit(0);
     Ok(())
