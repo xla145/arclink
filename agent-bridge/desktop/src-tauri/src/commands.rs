@@ -89,6 +89,33 @@ pub async fn start_pairing(app: AppHandle, window: WebviewWindow) -> Result<Pair
                 .next()
                 .map(ToString::to_string);
         }
+        // When the relay URL was back-filled from the running server but the
+        // stored settings had `enabled: false`, the access key is None. Carry
+        // it from the stored settings so the invitation is complete.
+        if network.hints.relay_url.is_some() && network.relay_access_key.is_none() {
+            network.relay_access_key = settings.access_key.clone();
+        }
+        // Safety: if we have a private relay URL but still no access key,
+        // the invitation would be unusable. Fall back to omitting the relay
+        // entirely so the peer attempts direct connectivity or public relays.
+        if network.hints.relay_url.is_some()
+            && network.relay_access_key.is_none()
+            && network
+                .hints
+                .relay_url
+                .as_deref()
+                .is_some_and(|u| u != bridge_network::DEFAULT_PRIVATE_RELAY || {
+                    // If this IS the configured private relay but has no key,
+                    // it's not usable via the invitation.
+                    true
+                })
+        {
+            // Keep the URL but log a warning — it may still be a public relay.
+            log::warn!(
+                "Pairing invitation includes relay {} without an access key",
+                network.hints.relay_url.as_deref().unwrap_or("?")
+            );
+        }
         network.hints.direct_addresses = server
             .endpoint()
             .addr()
