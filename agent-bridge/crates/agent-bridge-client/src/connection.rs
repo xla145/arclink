@@ -47,7 +47,7 @@ impl BridgeError {
     }
 }
 
-#[derive(uniffi::Record, Clone, Debug, serde::Deserialize)]
+#[derive(uniffi::Record, Clone, Debug, serde::Deserialize, serde::Serialize)]
 pub struct AgentInfo {
     pub id: String,
     pub name: String,
@@ -56,7 +56,7 @@ pub struct AgentInfo {
     pub validation: String,
 }
 
-#[derive(uniffi::Record, Clone, Debug, serde::Deserialize)]
+#[derive(uniffi::Record, Clone, Debug, serde::Deserialize, serde::Serialize)]
 pub struct ProcessInfo {
     pub process_id: String,
     pub generation: String,
@@ -66,7 +66,7 @@ pub struct ProcessInfo {
     pub exit_code: Option<i32>,
 }
 
-#[derive(uniffi::Record, Clone, Debug)]
+#[derive(uniffi::Record, Clone, Debug, serde::Serialize)]
 pub struct SystemInfo {
     pub running: bool,
     pub uptime_secs: u32,
@@ -75,7 +75,7 @@ pub struct SystemInfo {
     pub connected_devices: u32,
 }
 
-#[derive(uniffi::Record, Clone, Debug, serde::Deserialize)]
+#[derive(uniffi::Record, Clone, Debug, serde::Deserialize, serde::Serialize)]
 pub struct MacThread {
     pub id: String,
     pub title: String,
@@ -86,7 +86,7 @@ pub struct MacThread {
 
 /// One message in a conversation read back from the Mac's own session
 /// records: `user` or `assistant`.
-#[derive(uniffi::Record, Clone, Debug, serde::Deserialize)]
+#[derive(uniffi::Record, Clone, Debug, serde::Deserialize, serde::Serialize)]
 pub struct MacMessage {
     pub role: String,
     pub text: String,
@@ -103,14 +103,14 @@ pub struct MacMessage {
     pub assistant_phase: Option<String>,
 }
 
-#[derive(uniffi::Record, Clone, Debug, serde::Deserialize)]
+#[derive(uniffi::Record, Clone, Debug, serde::Deserialize, serde::Serialize)]
 pub struct MacModel {
     pub id: String,
     pub name: String,
 }
 
 /// One subfolder of a folder on the Mac, for choosing a project path.
-#[derive(uniffi::Record, Clone, Debug, serde::Deserialize)]
+#[derive(uniffi::Record, Clone, Debug, serde::Deserialize, serde::Serialize)]
 pub struct MacDirectoryEntry {
     pub name: String,
     pub path: String,
@@ -119,7 +119,7 @@ pub struct MacDirectoryEntry {
 }
 
 /// A folder inside the Mac user's home directory and its visible subfolders.
-#[derive(uniffi::Record, Clone, Debug, serde::Deserialize)]
+#[derive(uniffi::Record, Clone, Debug, serde::Deserialize, serde::Serialize)]
 pub struct MacDirectoryListing {
     pub path: String,
     /// `None` at the home directory; browsing never goes above it.
@@ -128,7 +128,7 @@ pub struct MacDirectoryListing {
     pub truncated: bool,
 }
 
-#[derive(uniffi::Record, Clone, Debug, serde::Deserialize)]
+#[derive(uniffi::Record, Clone, Debug, serde::Deserialize, serde::Serialize)]
 pub struct MacGitInfo {
     pub is_git_repo: bool,
     pub repo_root: Option<String>,
@@ -136,7 +136,7 @@ pub struct MacGitInfo {
     pub branches: Vec<String>,
 }
 
-#[derive(uniffi::Record, Clone, Debug, serde::Deserialize)]
+#[derive(uniffi::Record, Clone, Debug, serde::Deserialize, serde::Serialize)]
 pub struct MacPreparedWorkspace {
     pub path: String,
     pub branch: Option<String>,
@@ -145,7 +145,7 @@ pub struct MacPreparedWorkspace {
 
 /// A project path the Mac's Agent already tracked itself, plus the newest
 /// on-disk timestamp we could find for it (RFC3339), if any.
-#[derive(uniffi::Record, Clone, Debug, serde::Deserialize)]
+#[derive(uniffi::Record, Clone, Debug, serde::Deserialize, serde::Serialize)]
 pub struct MacProject {
     pub path: String,
     pub last_seen: Option<String>,
@@ -153,7 +153,7 @@ pub struct MacProject {
     pub threads: Vec<MacThread>,
 }
 
-#[derive(uniffi::Record, Clone, Debug, serde::Deserialize)]
+#[derive(uniffi::Record, Clone, Debug, serde::Deserialize, serde::Serialize)]
 pub struct ManagedProject {
     pub id: String,
     pub canonical_root: String,
@@ -162,14 +162,14 @@ pub struct ManagedProject {
     pub updated_at: String,
 }
 
-#[derive(uniffi::Record, Clone, Debug, serde::Deserialize)]
+#[derive(uniffi::Record, Clone, Debug, serde::Deserialize, serde::Serialize)]
 pub struct EnvironmentDescriptor {
     pub environment_id: String,
     pub service_instance: String,
     pub capabilities: Vec<String>,
 }
 
-#[derive(uniffi::Record, Clone, Debug, serde::Deserialize)]
+#[derive(uniffi::Record, Clone, Debug, serde::Deserialize, serde::Serialize)]
 pub struct ManagedThread {
     pub id: String,
     pub project_id: String,
@@ -184,7 +184,7 @@ pub struct ManagedThread {
     pub updated_at: String,
 }
 
-#[derive(uniffi::Record, Clone, Debug, serde::Deserialize)]
+#[derive(uniffi::Record, Clone, Debug, serde::Deserialize, serde::Serialize)]
 pub struct ManagedThreadSnapshot {
     pub environment_id: String,
     pub sequence: String,
@@ -197,7 +197,7 @@ pub struct ManagedThreadSnapshot {
     pub has_older_messages: bool,
 }
 
-#[derive(uniffi::Record, Clone, Debug, serde::Deserialize)]
+#[derive(uniffi::Record, Clone, Debug, serde::Deserialize, serde::Serialize)]
 pub struct ManagedRun {
     pub id: String,
     pub thread_id: String,
@@ -205,7 +205,7 @@ pub struct ManagedRun {
     pub revision: String,
 }
 
-#[derive(uniffi::Record, Clone, Debug, serde::Deserialize)]
+#[derive(uniffi::Record, Clone, Debug, serde::Deserialize, serde::Serialize)]
 pub struct ManagedApproval {
     pub id: String,
     pub run_id: String,
@@ -215,7 +215,7 @@ pub struct ManagedApproval {
     pub detail: String,
 }
 
-#[derive(uniffi::Record, Clone, Debug, serde::Deserialize)]
+#[derive(uniffi::Record, Clone, Debug, serde::Deserialize, serde::Serialize)]
 pub struct ManagedThreadHistory {
     pub thread_id: String,
     pub messages: Vec<ManagedMessage>,
@@ -223,29 +223,29 @@ pub struct ManagedThreadHistory {
     pub next_before_id: Option<String>,
 }
 
-#[derive(uniffi::Record, Clone, Debug, serde::Deserialize)]
+#[derive(uniffi::Record, Clone, Debug, serde::Deserialize, serde::Serialize)]
 pub struct ManagedThreadEvent {
     pub sequence: String,
     pub aggregate_id: String,
     pub event_type: String,
     pub schema_version: u32,
-    #[serde(rename = "payload", deserialize_with = "structured_json")]
+    #[serde(rename = "payload", deserialize_with = "structured_json", serialize_with = "json_string_as_value")]
     pub payload_json: String,
 }
 
-#[derive(uniffi::Record, Clone, Debug, serde::Deserialize)]
+#[derive(uniffi::Record, Clone, Debug, serde::Deserialize, serde::Serialize)]
 pub struct ManagedMessage {
     pub id: String,
     pub thread_id: String,
     pub run_id: Option<String>,
     pub client_message_id: Option<String>,
     pub role: String,
-    #[serde(rename = "content", deserialize_with = "structured_json")]
+    #[serde(rename = "content", deserialize_with = "structured_json", serialize_with = "json_string_as_value")]
     pub content_json: String,
     pub revision: String,
 }
 
-#[derive(uniffi::Record, Clone, Debug, serde::Deserialize)]
+#[derive(uniffi::Record, Clone, Debug, serde::Deserialize, serde::Serialize)]
 pub struct ManagedThreadReplay {
     pub environment_id: String,
     pub thread_id: String,
@@ -257,6 +257,12 @@ pub struct ManagedThreadReplay {
 fn structured_json<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
     let value = <serde_json::Value as serde::Deserialize>::deserialize(deserializer)?;
     Ok(value.to_string())
+}
+/// Re-parse a JSON string into a `Value` for serialization, so the field
+/// appears as a structured object rather than an escaped string.
+fn json_string_as_value<S: serde::Serializer>(value: &str, serializer: S) -> Result<S::Ok, S::Error> {
+    let parsed: serde_json::Value = serde_json::from_str(value).unwrap_or(serde_json::Value::String(value.to_string()));
+    serde::Serialize::serialize(&parsed, serializer)
 }
 #[derive(serde::Deserialize)]
 struct RawNetworkInfo {
@@ -977,10 +983,22 @@ impl BridgeConnection {
             body_json,
             timeout_ms,
         });
-        // This read-only catalog request is safe to buffer before negotiation:
-        // it fits every accepted ABP v1 frame limit. Mutations still wait for ACK.
-        let early_request = (method == "ListAgentProjects"
-            && request.encode(MIN_PEER_FRAME_BYTES).is_ok())
+        // Only these read-only queries may precede negotiation, and only when
+        // the complete frame fits every accepted ABP v1 peer. Hello and Open
+        // ACK are still validated before any result is accepted. In particular,
+        // mutations and unknown methods must keep waiting for the Open ACK.
+        let early_request = (matches!(
+            method,
+            "ListAgentProjects"
+                | "environment.describe"
+                | "projects.list"
+                | "threads.list"
+                | "threads.get"
+                | "threads.snapshot"
+                | "threads.history"
+                | "threads.replay"
+                | "threads.wait"
+        ) && request.encode(MIN_PEER_FRAME_BYTES).is_ok())
         .then_some(&request);
         let (mut send, mut recv, max, _) = open_stream_options(
             &connection,
@@ -1398,9 +1416,20 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn catalog_is_pipelined_once_but_invalid_hello_or_ack_never_succeeds() {
-        for mode in ["success", "incompatible", "unauthorized"] {
-            tokio::time::timeout(std::time::Duration::from_secs(3), async {
+    async fn read_queries_are_pipelined_once_but_invalid_hello_or_ack_never_succeeds() {
+        for method in [
+            "ListAgentProjects",
+            "environment.describe",
+            "projects.list",
+            "threads.list",
+            "threads.get",
+            "threads.snapshot",
+            "threads.history",
+            "threads.replay",
+            "threads.wait",
+        ] {
+            for mode in ["success", "incompatible", "unauthorized"] {
+                tokio::time::timeout(std::time::Duration::from_secs(3), async {
                 let host = Endpoint::builder(presets::Minimal).alpns(vec![wire::ALPN.to_vec()]).bind().await.unwrap();
                 let directory = tempfile::tempdir().unwrap();
                 let client = BridgeConnection::with_network(directory.path().join("phone.key").to_string_lossy().into_owned(),
@@ -1414,8 +1443,8 @@ mod tests {
                     // Hello/Open/Request client deadlocks here, proving the RTT saving.
                     assert!(matches!(wire::read_frame(&mut recv, 1024).await.unwrap(), Frame::Hello(_)));
                     assert!(matches!(wire::read_frame(&mut recv, 1024).await.unwrap(), Frame::Open(open) if open.kind == wire::STREAM_CONTROL));
-                    let Frame::Request(request) = wire::read_frame(&mut recv, 1024).await.unwrap() else { panic!("catalog request") };
-                    assert_eq!(request.method, "ListAgentProjects");
+                    let Frame::Request(request) = wire::read_frame(&mut recv, 1024).await.unwrap() else { panic!("read request") };
+                    assert_eq!(request.method, method);
                     assert_eq!(serde_json::from_str::<serde_json::Value>(&request.body_json).unwrap()["agent_id"], "codex");
                     let mut hello = Hello::new("pipeline-host");
                     hello.max_frame_bytes = 1024;
@@ -1433,13 +1462,13 @@ mod tests {
                     send.finish().unwrap();
                     let _ = send.stopped().await;
                     if mode == "success" {
-                        assert!(wire::read_frame(&mut recv, 1024).await.is_err(), "catalog must be submitted exactly once");
+                        assert!(wire::read_frame(&mut recv, 1024).await.is_err(), "read must be submitted exactly once");
                     }
                 });
                 assert_eq!(client.connect().await, ConnectionState::Connected);
-                let result = client.list_agent_projects("codex".into()).await;
+                let result = client.call(method, r#"{"agent_id":"codex"}"#.into(), 1000).await;
                 match mode {
-                    "success" => assert!(result.unwrap().is_empty()),
+                    "success" => assert_eq!(result.unwrap(), "[]"),
                     _ => assert_eq!(result.unwrap_err().code(), mode),
                 }
                 if mode == "success" {
@@ -1452,15 +1481,29 @@ mod tests {
                     server.await.unwrap();
                 }
                 host.close().await;
-            }).await.expect("pipelined catalog must not wait for an early reply");
+            }).await.expect("pipelined read must not wait for an early reply");
+            }
         }
     }
 
     #[tokio::test]
-    async fn mutations_and_oversize_catalog_wait_for_open_ack() {
+    async fn mutations_unknown_methods_and_oversize_reads_wait_for_open_ack() {
         for (method, body) in [
             ("StartProcess", "{}".to_owned()),
+            ("projects.create", "{}".to_owned()),
+            ("threads.create", "{}".to_owned()),
+            ("threads.send", "{}".to_owned()),
+            ("threads.interrupt", "{}".to_owned()),
+            ("threads.approval", "{}".to_owned()),
+            ("threads.model.set", "{}".to_owned()),
+            ("threads.provider.set", "{}".to_owned()),
+            ("threads.unknown", "{}".to_owned()),
             ("ListAgentProjects", "x".repeat(2048)),
+            ("threads.list", "x".repeat(2048)),
+            ("threads.snapshot", "x".repeat(2048)),
+            ("threads.history", "x".repeat(2048)),
+            ("threads.replay", "x".repeat(2048)),
+            ("threads.wait", "x".repeat(2048)),
         ] {
             tokio::time::timeout(std::time::Duration::from_secs(3), async {
                 let host = Endpoint::builder(presets::Minimal)
@@ -1541,11 +1584,17 @@ mod tests {
                     .unwrap();
                     send.finish().unwrap();
                     let _ = send.stopped().await;
+                    assert!(
+                        wire::read_frame(&mut recv, wire::MAX_FRAME_BYTES)
+                            .await
+                            .is_err(),
+                        "post-ACK request must be submitted exactly once"
+                    );
                 });
                 assert_eq!(client.connect().await, ConnectionState::Connected);
                 assert_eq!(client.call(method, body, 1000).await.unwrap(), "null");
-                client.disconnect().await;
                 server.await.unwrap();
+                client.disconnect().await;
                 host.close().await;
             })
             .await
