@@ -5,7 +5,7 @@ use iroh::{EndpointAddr, EndpointId, RelayConfig, RelayUrl};
 use serde::{Deserialize, Serialize};
 use std::{fmt, net::SocketAddr, str::FromStr};
 
-pub const DEFAULT_PRIVATE_RELAY: &str = "https://iroh.classktv.com";
+pub const DEFAULT_PRIVATE_RELAY: &str = "https://47.121.193.181";
 pub const MAX_INVITATION_BYTES: usize = 4096;
 
 #[derive(Debug, thiserror::Error)]

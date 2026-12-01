@@ -131,10 +131,22 @@ A timeout does not authorize automatic replay. Release the invitation mutex
 before publishing a short code over HTTP. Confirmed quit and updater cleanup
 both close controller connections after stopping the owned host.
 
+Console tabs own their device/project/thread identity. Switching sidebar selection
+must never retarget an existing tab's queries, sends, approvals or interrupts.
+Limit open tabs to four per device to reserve the host's eight stream slots for
+catalog, health and mutation RPCs. Activating an existing tab remains allowed at
+the limit; show a clear limit message without discarding tabs, and allow a new
+tab after one closes. Keep drafts and sync state stable across tab activation changes; close tabs and
+release their subscriptions when their owning device is removed. Stable callback
+identities or refs must prevent snapshot/status updates from restarting the sync
+loop. Guard delayed mutation results by their original tab/selection owner.
+
 Console responses belong to the selected device/project/thread. Discard delayed
 results from a prior selection and dispose subscriptions that finish after
 unmount. Test persistence rollback, duplicate endpoint protection, pairing
-deadlines, late subscription cleanup and cross-device result isolation.
+deadlines, late subscription cleanup and cross-device result isolation. Include
+multi-tab owner routing, draft retention, bounded snapshot/wait call counts,
+late callbacks after close and approval/interrupt routing tests.
 
 The short-code relay must be HTTPS-only at its reverse proxy (HTTP redirects).
 Codes expire after 120 seconds and are consumed once; cap active codes at 256,

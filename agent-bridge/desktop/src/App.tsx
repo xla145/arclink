@@ -1,6 +1,7 @@
 import arclinkIcon from "./assets/arclink-icon.svg";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { bridge, normalizeError, type Bridge } from "./bridge";
+import type { ControllerBridge } from "./controllerBridge";
 import { useSnapshot } from "./hooks/useSnapshot";
 import { useUpdate } from "./hooks/useUpdate";
 import { UpdatePanel } from "./components/UpdatePanel";
@@ -22,14 +23,20 @@ import { ManagedWorkspace } from "./components/ManagedWorkspace";
 
 export function App({
   api = bridge,
+  controllerApi,
   initialPairing = false,
+  initialConsolePairing = false,
+  initialTab = "devices",
   preview = false,
 }: {
   api?: Bridge;
+  controllerApi?: ControllerBridge;
   initialPairing?: boolean;
+  initialConsolePairing?: boolean;
+  initialTab?: "devices" | "agents" | "processes" | "shared" | "console";
   preview?: boolean;
 }) {
-  const [tab, setTab] = useState<"devices" | "agents" | "processes" | "shared" | "console">("devices");
+  const [tab, setTab] = useState<"devices" | "agents" | "processes" | "shared" | "console">(initialTab);
   const [settings, setSettings] = useState(false);
   const [logs, setLogs] = useState(false);
   const [pairing, setPairing] = useState(initialPairing);
@@ -220,7 +227,9 @@ export function App({
           </>
         )}
       </header>
-      <div className="scroll-content">
+      <div
+        className={`scroll-content${mainView && tab === "console" ? " console-scroll" : ""}`}
+      >
         {!pairing &&
           !settings &&
           !logs &&
@@ -455,7 +464,14 @@ export function App({
                 </section>
               )}
               {tab === "shared" && <section className="panel"><ManagedWorkspace api={api} devices={snapshot.devices} /></section>}
-              {tab === "console" && <section className="panel console-panel"><ConsoleView /></section>}
+              {tab === "console" && (
+                <section className="panel console-panel">
+                  <ConsoleView
+                    api={controllerApi}
+                    initialPairing={initialConsolePairing}
+                  />
+                </section>
+              )}
             </>
           )
         )}

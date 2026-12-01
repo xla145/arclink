@@ -79,16 +79,14 @@ pub async fn start_pairing(app: AppHandle, window: WebviewWindow) -> Result<Pair
             .map_err(|_| native_error("无法读取中继配置。"))??;
     let mut network = settings.network()?;
     if let Some(server) = state.network.lock().await.as_ref() {
-        if network.hints.relay_url.is_none() {
-            // Share the actual default home relay too. On a cellular network,
-            // saved LAN addresses and endpoint discovery alone may be unusable.
-            network.hints.relay_url = server
+        network = settings.invitation_network(
+            server
                 .endpoint()
                 .addr()
                 .relay_urls()
                 .next()
-                .map(ToString::to_string);
-        }
+                .map(ToString::to_string),
+        )?;
         network.hints.direct_addresses = server
             .endpoint()
             .addr()

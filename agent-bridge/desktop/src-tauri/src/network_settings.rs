@@ -53,10 +53,28 @@ impl StoredNetwork {
         .validate()
         .map_err(|_| invalid())
     }
+    /// A disabled private relay must never lend its credential to a home relay.
+    pub fn invitation_network(&self, home_relay: Option<String>) -> Result<PeerNetwork> {
+        let mut network = self.network()?;
+        if network.hints.relay_url.is_none() {
+            network.hints.relay_url = home_relay;
+        }
+        network.validate().map_err(|_| invalid())
+    }
     pub fn updated(&self, update: NetworkUpdate) -> Result<Self> {
         let relay_url =
             bridge_network::canonical_relay_url(&update.relay_url).map_err(|_| invalid())?;
         let access_key = match update.access_key {
+            None if self.access_key.is_some()
+                && bridge_network::canonical_relay_url(&self.relay_url)
+                    .map_err(|_| invalid())?
+                    != relay_url =>
+            {
+                return Err(BridgeError::new(
+                    "relay_key_required",
+                    "中继地址已更改，请为新中继填写访问密钥；不会复用原中继的密钥。",
+                ));
+            }
             None => self.access_key.clone(),
             Some(key) if key.is_empty() => None,
             Some(key) => Some(key),
@@ -139,6 +157,77 @@ pub fn save(_app: &tauri::AppHandle, settings: &StoredNetwork) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn invitation_credentials_remain_bound_to_enabled_configured_origin() {
+        let mut saved = StoredNetwork {
+            enabled: false,
+            relay_url: "https://private.example/".into(),
+            access_key: Some("private-fixture-key".into()),
+        };
+        for home in [
+            None,
+            Some("https://public.example/".into()),
+            Some(saved.relay_url.clone()),
+        ] {
+            let invitation = saved.invitation_network(home.clone()).unwrap();
+            assert_eq!(invitation.hints.relay_url, home);
+            assert!(invitation.relay_access_key.is_none());
+        }
+        saved.enabled = true;
+        let invitation = saved
+            .invitation_network(Some("https://public.example/".into()))
+            .unwrap();
+        assert_eq!(
+            invitation.hints.relay_url.as_deref(),
+            Some("https://private.example/")
+        );
+        assert_eq!(
+            invitation.relay_access_key.as_deref(),
+            Some("private-fixture-key")
+        );
+    }
+
+    #[test]
+    fn changed_origin_requires_explicit_key_and_same_origin_preserves_it() {
+        let saved = StoredNetwork {
+            enabled: true,
+            relay_url: "https://private.example/".into(),
+            access_key: Some("original-fixture-key".into()),
+        };
+        let update = |url: &str, key| NetworkUpdate {
+            enabled: true,
+            relay_url: url.into(),
+            access_key: key,
+        };
+        assert!(saved
+            .updated(update("https://other.example", None))
+            .is_err());
+        assert_eq!(
+            saved
+                .updated(update("https://private.example", None))
+                .unwrap()
+                .access_key,
+            saved.access_key
+        );
+        assert_eq!(
+            saved
+                .updated(update(
+                    "https://other.example",
+                    Some("new-fixture-key".into())
+                ))
+                .unwrap()
+                .access_key
+                .as_deref(),
+            Some("new-fixture-key")
+        );
+        assert!(saved
+            .updated(update("https://other.example", Some(String::new())))
+            .unwrap()
+            .access_key
+            .is_none());
+        assert_eq!(saved.access_key.as_deref(), Some("original-fixture-key"));
+    }
+
     #[test]
     fn update_is_write_only_and_preserves_or_clears_key() {
         let old = StoredNetwork {

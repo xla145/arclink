@@ -8,14 +8,14 @@ Applies to `bridge-network`, host networking, the Tauri settings boundary and iO
 
 - `NetworkServer::start_with_network(...)` adds optional private configuration; legacy `start(...)` remains a wrapper.
 - `get_network_settings()` returns `{enabled, relay_url, has_access_key}`.
-- Administrative/native provisioning API `update_network_settings(settings: {enabled, relay_url, access_key?})` returns the same public descriptor. `access_key: null` keeps the existing key; `""` clears it.
+- Desktop settings/native provisioning API `update_network_settings(settings: {enabled, relay_url, access_key?})` returns the same public descriptor. `access_key: null` keeps the existing key; `""` clears it.
 - UniFFI `PeerNetworkConfig {relayUrl: String?, relayAccessKey: String?, directAddresses: [String]}` is transient input.
 - `BridgeConnection.withNetwork(keyPath:endpointId:network:) throws` and `pairOverIrohWithNetwork(..., network:)` are additive; legacy entry points remain usable.
 - `validatePeerNetwork(network:) throws` normalizes boundary input; `BridgeConnection.pathKind()` asynchronously returns `direct`, `relay` or `unknown`.
 
 ## 3. Contracts
 
-`AddressHints {relay_url?, direct_addresses}` is public/serializable. `PeerNetwork` carries the optional credential, redacts Debug, and deliberately has no general Serialize implementation. Only `invitation_value()` may export it into a transient QR. Version-1 QR fields remain compatible; optional `network` contains `relay_url`, `relay_access_key`, `direct_addresses`. Pairing imports both paths in a single scan, automatically persists the credential in Keychain and reconnects using saved hints. Product settings contain no manual relay address/key/enable form; existing devices refresh by scanning the Mac QR again. Desktop relay configuration is provisioned natively for this deployment, outside ordinary user flows.
+`AddressHints {relay_url?, direct_addresses}` is public/serializable. `PeerNetwork` carries the optional credential, redacts Debug, and deliberately has no general Serialize implementation. Only `invitation_value()` may export it into a transient QR. Version-1 QR fields remain compatible; optional `network` contains `relay_url`, `relay_access_key`, `direct_addresses`. Pairing imports both paths in a single scan, automatically persists the credential in Keychain and reconnects using saved hints. The desktop Connection settings expose relay enable, HTTPS origin and a write-only access-key field. Mobile imports relay configuration through pairing; existing mobile devices refresh by scanning the Mac QR again. A blank desktop key field preserves the existing credential only when the canonical relay origin is unchanged; changing origin requires an explicitly supplied replacement key rather than silently forwarding the previous origin's credential. Loading failures remain actionable and must not become blank writable defaults.
 
 Desktop stores the entire private configuration in macOS Keychain service `dev.agent-bridge.desktop.relay`, account `private-relay-v1`. Public snapshots, events and settings responses never return the key. iOS stores keys in service `com.agentbridge.ios.private-relay` under unique staged references using `AfterFirstUnlockThisDeviceOnly`; `devices-v2.json` stores only `SavedPeerNetwork {relayURL?, credentialReference?, directAddresses}`. Failed/cancelled imports delete only their own staged item. After a durable device-record update/removal succeeds, delete superseded credentials only when no saved device still references them; preserve keys if persistence fails.
 
@@ -30,7 +30,10 @@ Desktop live updates preserve endpoint identity, paired grants and Agent process
 | Condition | Required behavior |
 | --- | --- |
 | Relay URL | HTTPS canonical origin, <=512 bytes, no userinfo/query/fragment/path beyond `/` |
-| Access key | If supplied, nonempty, <=256 bytes, no ASCII controls; requires relay URL |
+| Access key | If supplied, nonempty, <=256 bytes, no ASCII controls; requires relay URL; never implicitly reuse across canonical origins |
+| Changed canonical origin with saved key and `access_key: null` | `relay_key_required`; preserve saved settings until an explicit replacement or clear |
+| Relay settings initial read fails | Show error and explicit retry; prevent writes based on unknown saved state |
+| Disabled/private key with unrelated advertised relay | Do not attach private key to fallback invitation |
 | Direct hints | <=8 valid socket addresses, nonzero port, no unspecified/multicast IP; deduplicate |
 | Network JSON helper / QR | `PeerNetwork::from_json` <=4096 bytes; typed FFI validates fields; Swift whole invitation <=16384 bytes, token <=4096 bytes, <=16 pair URLs; errors never echo raw input |
 | Conflicting key for the same relay | `relay_conflict` / localized conflict; preserve existing leases |
@@ -49,7 +52,7 @@ Bad: re-scan an existing Mac and replace its workspace, overwrite a shared relay
 
 Assert URL/key/hint rejection and redaction; authenticated forced-relay data exchange; direct selection with both paths; direct success with unreachable relay; relay-to-direct upgrade preserving an active stream; same-key lease reuse, conflicting-key rejection and final-release restoration. ABP tests must continue proving authorization and independent multi-host RPC ownership.
 
-Desktop checks cover write-only descriptors and administrative null/empty key updates; product settings must expose automatic networking without credential fields. Scan-only UI tests assert no manual address/key controls and an accessible existing-device re-scan action. Swift checks cover old QR/record compatibility, Keychain staging, cancelled/rejected scan, persistence rollback, existing-device refresh/history retention, target-only missing-credential recovery, rejection of other-host missing credentials, path labels and shared-origin conflicts. Regenerate both Swift bindings and device/simulator XCFramework slices together.
+Desktop checks cover write-only descriptors, explicit null/empty key updates, canonical-origin credential binding, failed initial loads and settings reconciliation. Mobile scan-only UI tests assert no manual address/key controls and an accessible existing-device re-scan action. Swift checks cover old QR/record compatibility, Keychain staging, cancelled/rejected scan, persistence rollback, existing-device refresh/history retention, target-only missing-credential recovery, rejection of other-host missing credentials, path labels and shared-origin conflicts. Regenerate both Swift bindings and device/simulator XCFramework slices together.
 
 Real LAN/cellular acceptance requires actual desktop/iOS evidence. A loopback fixture or production relay echo through SSH proves only its stated transport path; neither proves cellular App behavior.
 
@@ -71,8 +74,12 @@ connection failure until a successful attempt; they must not continually replace
 an actionable timeout with Connecting.
 
 Pairing invitations include the endpoint's actual advertised home relay even
-when no private relay is configured. Explicit private configuration and its
-credential stay authoritative. Keep LAN/direct hints alongside the relay hint;
+when no private relay is configured. Explicit enabled private configuration and its
+credential stay authoritative. Never attach a stored disabled/private credential
+to an unrelated advertised home relay; URL and key must share the same canonical
+origin and authorized configuration. The default relay origin is now
+`https://47.121.193.181/`; this default does not migrate saved configuration or
+embed an access key. Keep LAN/direct hints alongside the relay hint;
 never promise cellular connectivity merely because default relay mode is enabled.
 An old saved invitation may require endpoint-preserving re-scan to gain this hint.
 
@@ -94,7 +101,7 @@ seconds, then use the existing iroh resolver with a five-second bound on failure
 or timeout. A successful OS answer with no records for one address family stays
 empty rather than mixing in a different resolver's answer. TXT discovery, cache
 clearing and reset delegate to the default resolver. Non-Apple platforms keep
-the default resolver. Never hardcode a relay IP or disable TLS verification.
+the default resolver. Do not bypass DNS with a hidden address override or disable TLS verification. The explicitly configured direct-IP HTTPS relay remains allowed when its IP SAN and trust chain validate.
 
 `pair_over_iroh_with_progress(..., PeerNetworkConfig, PairingProgressCallback)`
 is additive; older pairing exports remain wrappers. Connecting covers endpoint

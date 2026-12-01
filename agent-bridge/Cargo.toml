@@ -4,7 +4,7 @@ members = ["crates/bridge-network", "crates/abp-protocol", "crates/agent-adapter
 default-members = ["crates/abp-protocol", "crates/agent-adapters", "crates/agentd", "crates/abp-test-harness"]
 
 [workspace.package]
-version = "0.1.7"
+version = "0.1.8"
 edition = "2021"
 license = "MIT"
 rust-version = "1.91"
@@ -29,3 +29,9 @@ tempfile = "3"
 [patch.crates-io]
 netdev = { path = "third_party/netdev" }
 netwatch = { path = "third_party/netwatch" }
+
+# Workaround for macOS ld/strip producing mis-aligned LINKEDIT string pools when
+# MACOSX_DEPLOYMENT_TARGET >= 12.0 (chained fixups) is combined with Cargo's
+# default `-C strip=debuginfo`, which causes dyld to reject proc-macro dylibs.
+[profile.release]
+strip = "none"

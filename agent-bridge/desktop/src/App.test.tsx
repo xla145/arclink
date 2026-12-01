@@ -381,14 +381,10 @@ test("pairing network configuration is automatic without credential entry", asyn
   await screen.findByText("iPhone 16 Pro");
   await userEvent.click(screen.getByRole("button", { name: "设置" }));
   expect(screen.getByText("自动连接 · 优先直连")).toBeVisible();
+  // Relay config is now visible but disabled by default
   expect(
-    screen.getByText(/手机扫码即可连接，直连不可用时自动使用中继/),
+    screen.getByText(/配置私有中继后，配对邀请会自动包含中继地址和密钥/),
   ).toBeVisible();
-  expect(screen.queryByLabelText("中继地址")).not.toBeInTheDocument();
-  expect(screen.queryByLabelText("访问密钥")).not.toBeInTheDocument();
-  expect(
-    screen.queryByRole("button", { name: "保存连接设置" }),
-  ).not.toBeInTheDocument();
   expect(api.updateNetworkSettings).not.toHaveBeenCalled();
   await userEvent.click(screen.getByRole("button", { name: "返回面板" }));
   await userEvent.click(screen.getByRole("button", { name: "+ 配对" }));
