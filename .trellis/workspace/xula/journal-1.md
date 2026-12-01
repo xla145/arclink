@@ -150,3 +150,34 @@ Implemented the approved Rust daemon/client delivery: bounded ABP, SQLite author
 ### Status
 
 [OK] **Completed**
+
+
+## Session 6: 发布 ArcLink 0.1.8 多标签与中继设置
+<!-- trellis-session: v=2 fp=2c6775cb27fd36b0 -->
+
+**Date**: 2026-12-01
+**Task**: 发布 ArcLink 0.1.8 多标签与中继设置
+**Branch**: `codex/arclink-website-0.1.8`
+
+### Summary
+
+完成多标签设备归属、稳定同步与草稿保留，中继密钥origin绑定修复；合并main并发布0.1.8，GitHub/R2/官网与双架构签名、arm64隔离更新安装验证通过。保留父任务待手机流量验收。
+
+### Git Commits
+
+| Hash | Message |
+|------|---------|
+| `cb14c81` | release(arclink): 整合多标签与中继配置并准备 0.1.8 |
+
+### Testing
+
+- [OK] 前端68/68，Rust desktop25/client21/network6，发布与官网测试通过
+- [OK] 双源公开37项检查、双架构签名与版本绑定、临时0.1.6至0.1.8实际安装通过
+
+### Status
+
+[OK] **Completed**
+
+### Next Steps
+
+- iPhone原设备重扫邀请并确认蜂窝网络会话加载；未宣称实测加速
