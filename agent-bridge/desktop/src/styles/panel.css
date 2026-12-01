@@ -1243,3 +1243,5 @@ a {
   color: var(--accent); padding: 8px 16px;
   background: var(--accent-soft); border-radius: 10px;
 }
+
+.console-device-select { display:flex; align-items:center; gap:8px; flex:1; min-width:0; border:0; background:none; color:inherit; text-align:left; padding:0; cursor:pointer; }

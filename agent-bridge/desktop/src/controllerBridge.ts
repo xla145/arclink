@@ -42,6 +42,7 @@ function normalizeError(error: unknown): BridgeError {
 async function call<T>(
   command: string,
   args?: Record<string, unknown>,
+  timeoutMs = 30_000,
 ): Promise<T> {
   if (!isTauri())
     throw {
@@ -59,7 +60,7 @@ async function call<T>(
               code: "timeout",
               message: "操作超时，请重试。",
             } satisfies BridgeError),
-          30_000,
+          timeoutMs,
         );
       }),
     ]);
@@ -74,7 +75,7 @@ export const controllerBridge = {
   // Device management
   listDevices: () => call<ControllerDevice[]>("controller_list_devices"),
   pair: (invitation: string) =>
-    call<ControllerDevice>("controller_pair", { invitation }),
+    call<ControllerDevice>("controller_pair", { invitation }, 190_000),
   removeDevice: (deviceId: string) =>
     call<void>("controller_remove_device", { deviceId }),
   renameDevice: (deviceId: string, name: string) =>
@@ -251,7 +252,7 @@ export const controllerBridge = {
 
   // Short-code pairing
   pairByCode: (code: string) =>
-    call<ControllerDevice>("controller_pair_by_code", { code }),
+    call<ControllerDevice>("controller_pair_by_code", { code }, 210_000),
 
   // Event subscriptions
   subscribe: async (

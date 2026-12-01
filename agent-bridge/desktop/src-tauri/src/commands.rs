@@ -276,14 +276,19 @@ pub struct PairCode {
 #[tauri::command]
 pub async fn publish_pair_code(app: AppHandle) -> Result<PairCode> {
     let state = app.state::<AppState>();
-    let invitation = state.invitation.lock().await;
-    let session = invitation
-        .as_ref()
-        .ok_or_else(|| native_error("请先点击「配对新设备」生成邀请。"))?;
-
-    let payload = &session.qr_payload;
-
-    let client = reqwest::Client::new();
+    let payload = {
+        let invitation = state.invitation.lock().await;
+        invitation
+            .as_ref()
+            .ok_or_else(|| native_error("请先点击「配对新设备」生成邀请。"))?
+            .qr_payload
+            .clone()
+    };
+    // Cancellation must not wait for the network request while holding the invitation lock.
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(20))
+        .build()
+        .map_err(|_| native_error("无法创建配对中转连接。"))?;
     let response = client
         .post(format!("{PAIR_RELAY_URL}/codes"))
         .header("Content-Type", "application/json")
