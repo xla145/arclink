@@ -52,7 +52,10 @@ impl std::fmt::Display for ControllerError {
 type Result<T> = std::result::Result<T, ControllerError>;
 
 /// Helper: get the connection for a device, or error.
-fn conn(app: &AppHandle, device_id: &str) -> std::result::Result<Arc<BridgeConnection>, ControllerError> {
+fn conn(
+    app: &AppHandle,
+    device_id: &str,
+) -> std::result::Result<Arc<BridgeConnection>, ControllerError> {
     let state = app.state::<ControllerState>();
     // We can't hold the async lock in a sync fn, so use try_lock with a
     // fallback message. In practice the pool lock is never held long.
@@ -67,7 +70,10 @@ fn conn(app: &AppHandle, device_id: &str) -> std::result::Result<Arc<BridgeConne
 }
 
 /// Async version for commands that need pool access inside async context.
-async fn conn_async(app: &AppHandle, device_id: &str) -> std::result::Result<Arc<BridgeConnection>, ControllerError> {
+async fn conn_async(
+    app: &AppHandle,
+    device_id: &str,
+) -> std::result::Result<Arc<BridgeConnection>, ControllerError> {
     let state = app.state::<ControllerState>();
     let pool = state.pool.lock().await;
     pool.get(device_id).ok_or_else(|| ControllerError {
@@ -134,12 +140,14 @@ pub async fn controller_list_devices(app: AppHandle) -> Result<Vec<ControllerDev
 
 #[tauri::command]
 pub async fn controller_pair(app: AppHandle, invitation: String) -> Result<ControllerDevice> {
+    if invitation.len() > 16_384 {
+        return Err(ControllerError::from("邀请信息过长。".to_string()));
+    }
     // Parse invitation JSON (same format as iOS QR payload).
-    let payload: Value =
-        serde_json::from_str(&invitation).map_err(|_| ControllerError {
-            code: "invalid_invitation".into(),
-            message: "无法解析邀请信息，请检查格式。".into(),
-        })?;
+    let payload: Value = serde_json::from_str(&invitation).map_err(|_| ControllerError {
+        code: "invalid_invitation".into(),
+        message: "无法解析邀请信息，请检查格式。".into(),
+    })?;
 
     let endpoint_id = payload["endpoint_id"]
         .as_str()
@@ -148,10 +156,7 @@ pub async fn controller_pair(app: AppHandle, invitation: String) -> Result<Contr
             message: "邀请中缺少 endpoint_id。".into(),
         })?
         .to_string();
-    let session_id = payload["session_id"]
-        .as_str()
-        .unwrap_or("")
-        .to_string();
+    let session_id = payload["session_id"].as_str().unwrap_or("").to_string();
     let token = payload["token"]
         .as_str()
         .ok_or_else(|| ControllerError {
@@ -177,6 +182,11 @@ pub async fn controller_pair(app: AppHandle, invitation: String) -> Result<Contr
         .unwrap_or_default();
 
     let state = app.state::<ControllerState>();
+    if state.registry.lock().await.contains_endpoint(&endpoint_id) {
+        return Err(ControllerError::from(
+            "这台 Mac 已配对；请先移除原设备后再重新配对。".to_string(),
+        ));
+    }
     let key_path = state.key_path.to_string_lossy().to_string();
 
     let network_config = agent_bridge_client::PeerNetworkConfig {
@@ -186,7 +196,10 @@ pub async fn controller_pair(app: AppHandle, invitation: String) -> Result<Contr
     };
 
     // Emit progress.
-    let _ = app.emit("controller-pair-progress", serde_json::json!({ "stage": "connecting" }));
+    let _ = app.emit(
+        "controller-pair-progress",
+        serde_json::json!({ "stage": "connecting" }),
+    );
 
     let outcome = agent_bridge_client::pair_over_iroh_with_network(
         endpoint_id.clone(),
@@ -206,7 +219,11 @@ pub async fn controller_pair(app: AppHandle, invitation: String) -> Result<Contr
     }
 
     // Store credential in Keychain.
-    let cred_ref = registry::credential_ref(&outcome.device_id);
+    let cred_ref = format!(
+        "{}:{}",
+        registry::credential_ref(&outcome.device_id),
+        uuid::Uuid::new_v4()
+    );
     if let Some(key) = &relay_access_key {
         tokio::task::spawn_blocking({
             let cred_ref = cred_ref.clone();
@@ -224,14 +241,19 @@ pub async fn controller_pair(app: AppHandle, invitation: String) -> Result<Contr
         endpoint_id,
         name: device_name.clone(),
         relay_url: relay_url.clone(),
-        credential_ref: cred_ref,
+        credential_ref: cred_ref.clone(),
         direct_addresses,
         paired_at: chrono::Utc::now().to_rfc3339(),
         last_seen: Some(chrono::Utc::now().to_rfc3339()),
     };
-    {
-        let mut reg = state.registry.lock().await;
-        reg.add(device.clone()).map_err(ControllerError::from)?;
+    let saved = state.registry.lock().await.add(device.clone());
+    if let Err(error) = saved {
+        // This staged reference belongs only to this attempt, never an existing device.
+        if relay_access_key.is_some() {
+            let _ =
+                tokio::task::spawn_blocking(move || registry::remove_credential(&cred_ref)).await;
+        }
+        return Err(ControllerError::from(error));
     }
 
     // Start connecting.
@@ -260,16 +282,14 @@ pub async fn controller_pair(app: AppHandle, invitation: String) -> Result<Contr
 #[tauri::command]
 pub async fn controller_remove_device(app: AppHandle, device_id: String) -> Result<()> {
     let state = app.state::<ControllerState>();
-    // Disconnect first.
-    {
-        let mut pool = state.pool.lock().await;
-        pool.remove(&device_id).await;
-    }
-    // Remove from registry + clean up credential.
-    let removed = {
-        let mut reg = state.registry.lock().await;
-        reg.remove(&device_id)
-    };
+    // Only disconnect/delete credentials after the removal is durably saved.
+    let removed = state
+        .registry
+        .lock()
+        .await
+        .remove(&device_id)
+        .map_err(ControllerError::from)?;
+    state.pool.lock().await.remove(&device_id).await;
     if let Some(device) = removed {
         let cred_ref = device.credential_ref;
         let _ = tokio::task::spawn_blocking(move || registry::remove_credential(&cred_ref)).await;
@@ -409,9 +429,7 @@ pub async fn controller_prepare_workspace(
     branch: Option<String>,
 ) -> Result<Value> {
     let c = conn_async(&app, &device_id).await?;
-    let result = c
-        .prepare_git_workspace(path, mode, branch)
-        .await?;
+    let result = c.prepare_git_workspace(path, mode, branch).await?;
     Ok(serde_json::to_value(result).unwrap_or(Value::Null))
 }
 
@@ -420,10 +438,7 @@ pub async fn controller_prepare_workspace(
 // ---------------------------------------------------------------------------
 
 #[tauri::command]
-pub async fn controller_describe_environment(
-    app: AppHandle,
-    device_id: String,
-) -> Result<Value> {
+pub async fn controller_describe_environment(app: AppHandle, device_id: String) -> Result<Value> {
     let c = conn_async(&app, &device_id).await?;
     let desc = c.describe_environment().await?;
     Ok(serde_json::to_value(desc).unwrap_or(Value::Null))
@@ -577,7 +592,13 @@ pub async fn controller_thread_set_provider(
 ) -> Result<Value> {
     let c = conn_async(&app, &device_id).await?;
     let result = c
-        .set_managed_thread_provider(command_id, thread_id, provider_id, model, Some(expected_revision))
+        .set_managed_thread_provider(
+            command_id,
+            thread_id,
+            provider_id,
+            model,
+            Some(expected_revision),
+        )
         .await?;
     Ok(serde_json::to_value(result).unwrap_or(Value::Null))
 }
@@ -652,11 +673,7 @@ pub async fn controller_attach_io(
 }
 
 #[tauri::command]
-pub async fn controller_write_stdin(
-    app: AppHandle,
-    lease_id: String,
-    data: String,
-) -> Result<()> {
+pub async fn controller_write_stdin(app: AppHandle, lease_id: String, data: String) -> Result<()> {
     let io_handles = app.state::<IoHandles>();
     let handle = io_handles.get(&lease_id).ok_or_else(|| ControllerError {
         code: "io_not_found".into(),
@@ -688,16 +705,26 @@ const PAIR_RELAY_URL: &str = "https://arclink.classktv.com/pair-relay";
 #[tauri::command]
 pub async fn controller_pair_by_code(app: AppHandle, code: String) -> Result<ControllerDevice> {
     let code = code.trim().to_uppercase();
-    if code.is_empty() {
+    if code.len() != 7
+        || code.as_bytes()[3] != b'-'
+        || !code
+            .bytes()
+            .enumerate()
+            .all(|(i, b)| i == 3 || b.is_ascii_uppercase() || b.is_ascii_digit())
+    {
         return Err(ControllerError {
             code: "invalid_code".into(),
-            message: "请输入配对码。".into(),
+            message: "请输入完整配对码，例如 ABC-234。".into(),
         });
     }
 
     // Fetch invitation from relay
     let url = format!("{PAIR_RELAY_URL}/codes/{code}");
-    let response = reqwest::get(&url).await.map_err(|e| ControllerError {
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(20))
+        .build()
+        .map_err(|_| ControllerError::from("无法创建配对中转连接。".to_string()))?;
+    let response = client.get(&url).send().await.map_err(|e| ControllerError {
         code: "network_error".into(),
         message: format!("无法连接配对中转服务：{e}"),
     })?;
@@ -729,4 +756,3 @@ pub async fn controller_pair_by_code(app: AppHandle, code: String) -> Result<Con
     // Delegate to the existing JSON-based pair command
     controller_pair(app, invitation).await
 }
-

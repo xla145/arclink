@@ -116,6 +116,33 @@ Correct: keep the cache until daemon cancellation succeeds, preserving retry.
 
 See [the private relay contract](../backend/agent-bridge-private-relay.md) for additive APIs, QR metadata, Keychain namespaces, validation, shared endpoint leases and actual path reporting. Keep existing device identity, history and Agent lifecycle contracts.
 
+## Desktop remote controller
+
+Persist registry changes atomically before publishing them in memory. Failed loads
+leave the registry read-only; failed writes preserve the previous saved devices.
+Stage each pairing credential under a unique reference, and delete only that
+staged item if registry persistence fails. Persist removal before disconnecting
+or deleting credentials. Reject already-paired endpoints before pairing or
+credential writes; desktop users remove that remote device before pairing again.
+
+Pairing bridge deadlines are 190 seconds for invitations and 210 seconds for
+short codes, covering connection, human approval and the 20-second HTTP request.
+A timeout does not authorize automatic replay. Release the invitation mutex
+before publishing a short code over HTTP. Confirmed quit and updater cleanup
+both close controller connections after stopping the owned host.
+
+Console responses belong to the selected device/project/thread. Discard delayed
+results from a prior selection and dispose subscriptions that finish after
+unmount. Test persistence rollback, duplicate endpoint protection, pairing
+deadlines, late subscription cleanup and cross-device result isolation.
+
+The short-code relay must be HTTPS-only at its reverse proxy (HTTP redirects).
+Codes expire after 120 seconds and are consumed once; cap active codes at 256,
+limit requests to 10 per IP and 120 globally per minute, and bound rate buckets
+to 4096. Trust proxy IP headers only from loopback. Responses prohibit caching;
+reject malformed/oversized bodies and enforce bounded socket reads. Do not log
+invitations or credentials.
+
 ## Development credential storage
 
 macOS Debug and Release share the existing private relay Keychain item

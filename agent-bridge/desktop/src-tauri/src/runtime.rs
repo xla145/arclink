@@ -198,7 +198,9 @@ pub async fn request_shutdown(app: AppHandle, confirmed: bool) -> Result<()> {
 // Keep shutdown ownership until install/restart completes, so Quit cannot race
 // replacement of the app bundle. Failed cleanup permits a later explicit retry.
 pub async fn stop_for_update(app: &AppHandle) -> Result<()> {
-    stop_owned_host(app).await
+    stop_owned_host(app).await?;
+    crate::controller::shutdown(app).await;
+    Ok(())
 }
 
 async fn stop_owned_host(app: &AppHandle) -> Result<()> {

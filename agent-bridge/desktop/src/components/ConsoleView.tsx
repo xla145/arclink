@@ -12,7 +12,7 @@ import type {
   ThreadSnapshot,
 } from "../types";
 import { Icon } from "./Icons";
-import { ErrorBanner, EmptyState } from "./Common";
+import { EmptyState } from "./Common";
 
 const newId = () => crypto.randomUUID();
 const providerLabel = (p: string) =>
@@ -64,14 +64,15 @@ export function ConsoleView({ api = controllerBridge }: { api?: ControllerBridge
   const [newThreadTitle, setNewThreadTitle] = useState("");
   const [newThreadProvider, setNewThreadProvider] = useState("codex");
   const [claudeSupported, setClaudeSupported] = useState(false);
-  const [panel, setPanel] = useState<"chat" | "terminal">("chat");
 
   const generation = useRef(0);
   const current = useRef<ThreadSnapshot | null>(null);
   const pendingMessage = useRef<string | null>(null);
   const messagesEnd = useRef<HTMLDivElement>(null);
 
-  const device = devices.find((d) => d.device_id === deviceId);
+  const selection = useRef({ deviceId, projectId, threadId });
+  selection.current = { deviceId, projectId, threadId };
+  const threadOwner = useRef<{ deviceId: string; projectId: string } | null>(null);
   const running = snapshot?.runs?.some((r) => active(r.status)) ?? false;
   const uncertainRun = snapshot?.runs?.some((r) => r.status === "outcome_unknown") ?? false;
 
@@ -109,7 +110,7 @@ export function ConsoleView({ api = controllerBridge }: { api?: ControllerBridge
             : d,
         ),
       );
-    }).then((fn) => { unsub = fn; });
+    }).then((fn) => { if (cancelled) fn(); else unsub = fn; });
     return () => { cancelled = true; clearInterval(timer); unsub?.(); };
   }, [api]);
 
@@ -118,6 +119,8 @@ export function ConsoleView({ api = controllerBridge }: { api?: ControllerBridge
     let cancelled = false;
     setProjects([]);
     setProjectId("");
+    setClaudeSupported(false);
+    setNewThreadProvider("codex");
     if (!deviceId) return;
     const load = async () => {
       try {
@@ -162,7 +165,7 @@ export function ConsoleView({ api = controllerBridge }: { api?: ControllerBridge
     setUncertain(false);
     setDraft("");
     setError(null);
-    if (!threadId || !deviceId) return;
+    if (!threadId || !deviceId || threadOwner.current?.deviceId !== deviceId || threadOwner.current?.projectId !== projectId) return;
     let cancelled = false;
     let retryTimer: ReturnType<typeof setTimeout> | undefined;
     const valid = () => !cancelled && generation.current === epoch;
@@ -195,11 +198,11 @@ export function ConsoleView({ api = controllerBridge }: { api?: ControllerBridge
     };
     void run();
     return () => { cancelled = true; if (retryTimer) clearTimeout(retryTimer); };
-  }, [api, deviceId, threadId]);
+  }, [api, deviceId, projectId, threadId]);
 
   // Auto-scroll to bottom.
   useEffect(() => {
-    messagesEnd.current?.scrollIntoView({ behavior: "smooth" });
+    messagesEnd.current?.scrollIntoView?.({ behavior: "smooth" });
   }, [snapshot?.messages.length]);
 
   // --- actions ---
@@ -297,11 +300,12 @@ export function ConsoleView({ api = controllerBridge }: { api?: ControllerBridge
         )}
         <div className="console-device-list">
           {devices.map((d) => (
-            <button
+            <div
               key={d.device_id}
               className={`console-device-row ${deviceId === d.device_id ? "active" : ""}`}
-              onClick={() => setDeviceId(d.device_id)}
             >
+              <button className="console-device-select" onClick={() => setDeviceId(d.device_id)}>
+
               <span className={`status-dot ${d.state === "connected" ? "online" : d.state === "connecting" ? "connecting" : "offline"}`} />
               <div className="console-device-info">
                 <span className="name">{d.name}</span>
@@ -309,6 +313,7 @@ export function ConsoleView({ api = controllerBridge }: { api?: ControllerBridge
                   {d.state === "connected" ? (d.path_kind === "direct" ? "直连" : d.path_kind === "relay" ? "中继" : "在线") : d.state === "connecting" ? "连接中" : "离线"}
                 </small>
               </div>
+              </button>
               <button
                 className="icon-button revoke-button"
                 aria-label={`移除 ${d.name}`}
@@ -316,7 +321,7 @@ export function ConsoleView({ api = controllerBridge }: { api?: ControllerBridge
               >
                 <Icon name="close" size={11} />
               </button>
-            </button>
+            </div>
           ))}
           {!devices.length && !pairing && (
             <p className="subtle">配对远程 Mac，从这里控制其上的 Agent。</p>
@@ -334,7 +339,9 @@ export function ConsoleView({ api = controllerBridge }: { api?: ControllerBridge
                 e.preventDefault();
                 void action(async () => {
                   const created = await api.createProject(deviceId, newId(), newProjectPath.trim(), newProjectName.trim());
-                  setProjects(await api.listProjects(deviceId));
+                  const updated = await api.listProjects(deviceId);
+                  if (selection.current.deviceId !== deviceId) return;
+                  setProjects(updated);
                   setProjectId(created.id);
                   setCreatingProject(false);
                   setNewProjectName("");
@@ -367,7 +374,10 @@ export function ConsoleView({ api = controllerBridge }: { api?: ControllerBridge
               e.preventDefault();
               void action(async () => {
                 const created = await api.createThread(deviceId, newId(), projectId, newThreadProvider, newThreadTitle.trim() || "新对话");
-                setThreads(await api.listThreads(deviceId, projectId));
+                const updated = await api.listThreads(deviceId, projectId);
+                if (selection.current.deviceId !== deviceId || selection.current.projectId !== projectId) return;
+                setThreads(updated);
+                threadOwner.current = { deviceId, projectId };
                 setThreadId(created.id);
                 setNewThreadTitle("");
               });
@@ -384,7 +394,7 @@ export function ConsoleView({ api = controllerBridge }: { api?: ControllerBridge
                 <button
                   key={t.id}
                   className={`managed-row ${threadId === t.id ? "active" : ""}`}
-                  onClick={() => setThreadId(t.id)}
+                  onClick={() => { threadOwner.current = { deviceId, projectId }; setThreadId(t.id); }}
                 >
                   <span>{t.title}</span>
                   <small>{providerLabel(t.provider_id)} · {statusText(t.status)}</small>
@@ -417,7 +427,7 @@ export function ConsoleView({ api = controllerBridge }: { api?: ControllerBridge
               {snapshot.has_older_messages && (
                 <button className="text-button" disabled={busy} onClick={() => void action(async () => {
                   const page = await api.threadHistory(deviceId, snapshot.thread.id, snapshot.messages[0]?.id ?? null);
-                  if (current.current?.thread.id !== snapshot.thread.id) return;
+                  if (selection.current.deviceId !== deviceId || current.current?.thread.id !== snapshot.thread.id) return;
                   const next = current.current;
                   const existing = new Set(next.messages.map((m) => m.id));
                   publish({ ...next, messages: [...page.messages.filter((m) => !existing.has(m.id)), ...next.messages], has_older_messages: page.has_more });
@@ -450,6 +460,7 @@ export function ConsoleView({ api = controllerBridge }: { api?: ControllerBridge
             {uncertain && <p role="status" className="subtle">发送结果尚未确认，请等待同步。</p>}
             <div className="console-composer">
               <textarea
+                aria-label="远程对话消息"
                 value={draft}
                 onChange={(e) => setDraft(e.target.value)}
                 placeholder={`给 ${providerLabel(snapshot.thread.provider_id)} 发消息…`}

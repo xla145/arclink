@@ -32,15 +32,27 @@ impl Fixture {
             while !done.load(Ordering::Acquire) {
                 match listener.accept() {
                     Ok((mut socket, _)) => {
+                        // BSD/macOS can inherit the listener's nonblocking flag.
+                        // Reads below must wait for the complete request headers.
+                        socket.set_nonblocking(false).unwrap();
                         socket
                             .set_read_timeout(Some(Duration::from_secs(2)))
                             .unwrap();
+                        let mut request_bytes = Vec::new();
                         let mut buffer = [0; 4096];
-                        let count = socket.read(&mut buffer).unwrap_or(0);
-                        if count == 0 {
+                        while !request_bytes.windows(4).any(|bytes| bytes == b"\r\n\r\n")
+                            && request_bytes.len() < 16384
+                        {
+                            let count = socket.read(&mut buffer).unwrap_or(0);
+                            if count == 0 {
+                                break;
+                            }
+                            request_bytes.extend_from_slice(&buffer[..count]);
+                        }
+                        if request_bytes.is_empty() {
                             continue;
                         }
-                        let request = String::from_utf8_lossy(&buffer[..count]);
+                        let request = String::from_utf8_lossy(&request_bytes);
                         let path = request.split_whitespace().nth(1).unwrap_or("").to_owned();
                         recorded.lock().unwrap().push(path.clone());
                         let response = if path == "/primary" {
