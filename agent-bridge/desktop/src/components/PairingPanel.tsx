@@ -36,6 +36,8 @@ export const PairingPanel = forwardRef<
   const [now, setNow] = useState(Date.now());
   const [error, setError] = useState<BridgeError | null>(null);
   const [busy, setBusy] = useState(false);
+  const [pairCode, setPairCode] = useState<string | null>(null);
+  const [codeLoading, setCodeLoading] = useState(false);
   const [permissions, setPermissions] = useState<string[]>([
     "view",
     "session",
@@ -226,6 +228,37 @@ export const PairingPanel = forwardRef<
             </strong>
           </div>
           <p className="pairing-hint">使用兼容的 ArcLink 客户端扫描</p>
+          {session && seconds > 0 && (
+            <button
+              className="button secondary full"
+              onClick={() => {
+                void navigator.clipboard.writeText(session.qr_payload);
+              }}
+            >
+              复制邀请 JSON（用于桌面端配对）
+            </button>
+          )}
+          {session && seconds > 0 && (
+            <button
+              className="button primary full"
+              disabled={codeLoading || !!pairCode}
+              onClick={() => {
+                setCodeLoading(true);
+                void api.publishPairCode()
+                  .then((result) => { setPairCode(result.code); })
+                  .catch((cause) => { setError(normalizeError(cause)); })
+                  .finally(() => { setCodeLoading(false); });
+              }}
+            >
+              {codeLoading ? "生成中…" : pairCode ? `配对码: ${pairCode}` : "生成配对码"}
+            </button>
+          )}
+          {pairCode && (
+            <div className="pair-code-display">
+              <span className="pair-code">{pairCode}</span>
+              <p className="subtle centered">在另一台 Mac 的控制台输入此码即可配对，2 分钟有效</p>
+            </div>
+          )}
           <p className="subtle centered">扫描后仍需在这台主机确认授权</p>
         </>
       )}

@@ -114,6 +114,7 @@ export function previewBridge(state: string): Bridge {
       expires_at: new Date(Date.now() + 120000).toISOString(),
       qr_payload: "agent-bridge:preview-only-not-a-pairing-invitation",
     }),
+    publishPairCode: async () => ({ code: "ABC-123", expires_in: 120 }),
     cancelPairing: async () => {},
     approvePairing: unavailable,
     rejectPairing: unavailable,
