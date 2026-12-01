@@ -525,7 +525,7 @@ struct AddProjectView: View {
             }
         }
         if let deviceID {
-            await store.refreshManagedCatalog(deviceID: deviceID)
+            await store.refreshManagedCatalog(deviceID: deviceID, force: true)
             for kind in AgentKind.allCases where kind.installed {
                 await store.refreshConversationList(agent: kind, force: true)
             }

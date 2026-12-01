@@ -26,6 +26,18 @@ struct HomeView: View {
             .sorted { $0.createdAt > $1.createdAt }
     }
 
+    private func refreshCatalogs(force: Bool) async {
+        guard let deviceID = store.selectedDeviceID else { return }
+        await withTaskGroup(of: Void.self) { group in
+            group.addTask { @MainActor in await store.refreshManagedCatalog(deviceID: deviceID, force: force) }
+            for agent in AgentKind.allCases where agent.installed {
+                group.addTask { @MainActor in
+                    _ = await store.loadMacProjects(deviceID: deviceID, agent: agent, force: force)
+                }
+            }
+        }
+    }
+
     var body: some View {
         @Bindable var store = store
         ScrollView {
@@ -71,27 +83,9 @@ struct HomeView: View {
             .padding(.bottom, ArcTheme.Space.s4)
         }
         .scrollDismissesKeyboard(.interactively)
-        .refreshable {
-            for agent in AgentKind.allCases where agent.installed {
-                await store.refreshConversationList(agent: agent)
-            }
-            if let device = store.selectedDeviceID { await store.refreshManagedCatalog(deviceID: device) }
-        }
-        .task(id: store.selectedDeviceID) {
-            for agent in AgentKind.allCases where agent.installed {
-                await store.refreshConversationList(agent: agent, force: false)
-            }
-            if let device = store.selectedDeviceID { await store.refreshManagedCatalog(deviceID: device) }
-        }
-        .onAppear {
-            // Returning to Home should refresh stale catalogs even when the
-            // selected device did not change; the cache keeps this inexpensive.
-            Task {
-                for agent in AgentKind.allCases where agent.installed {
-                    await store.refreshConversationList(agent: agent, force: false)
-                }
-                if let device = store.selectedDeviceID { await store.refreshManagedCatalog(deviceID: device) }
-            }
+        .refreshable { await refreshCatalogs(force: true) }
+        .task(id: "\(store.selectedDeviceID ?? "")/\(store.online)") {
+            await refreshCatalogs(force: false)
         }
         .background(ArcTheme.bg)
         // An inset (not an overlay) so it sits above whichever tab bar is showing.
