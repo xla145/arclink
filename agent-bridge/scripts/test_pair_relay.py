@@ -9,10 +9,11 @@ import sys
 import os
 
 sys.path.insert(0, os.path.dirname(__file__))
-from pair_relay import PairRelayHandler, _codes, _lock
+from pair_relay import PairRelayHandler, _codes, _lock, _rates
+import pair_relay
 import http.server
 
-PORT = 19877
+PORT = 0
 BASE = f"http://127.0.0.1:{PORT}"
 
 SAMPLE_INVITATION = json.dumps({
@@ -32,7 +33,8 @@ def start_server():
     server = http.server.HTTPServer(("127.0.0.1", PORT), PairRelayHandler)
     t = threading.Thread(target=server.serve_forever, daemon=True)
     t.start()
-    time.sleep(0.1)
+    global BASE
+    BASE = f"http://127.0.0.1:{server.server_port}"
     return server
 
 
@@ -127,15 +129,60 @@ def test_case_insensitive():
     print("✓ case_insensitive")
 
 
+def test_expiry_and_no_store():
+    result = post_code(SAMPLE_INVITATION)
+    with _lock:
+        payload, _ = _codes[result["code"]]
+        _codes[result["code"]] = (payload, time.time() - 1)
+    assert get_code(result["code"])[0] == 410
+    result = post_code(SAMPLE_INVITATION)
+    with urllib.request.urlopen(f"{BASE}/codes/{result['code']}") as response:
+        assert response.headers["Cache-Control"] == "no-store"
+        assert response.headers.get("Access-Control-Allow-Origin") is None
+    print("✓ expiry_and_no_store")
+
+
+def test_rate_limits():
+    for _ in range(pair_relay.RATE_PER_IP):
+        assert get_code("ZZZ-ZZZ")[0] == 404
+    assert get_code("ZZZ-ZZZ")[0] == 429
+    with _lock:
+        _rates.clear()
+    for i in range(pair_relay.RATE_GLOBAL):
+        assert pair_relay._allow_request(str(i))
+    assert not pair_relay._allow_request("another")
+    print("✓ rate_limits")
+
+
+def test_capacity_and_invalid_lengths():
+    with _lock:
+        for i in range(pair_relay.MAX_CODES):
+            _codes[str(i)] = (SAMPLE_INVITATION, time.time() + 120)
+    try:
+        post_code(SAMPLE_INVITATION)
+        assert False, "capacity must fail closed"
+    except urllib.error.HTTPError as e:
+        assert e.code == 503
+    assert len(_codes) == pair_relay.MAX_CODES
+    import http.client
+    for value in ("-1", "not-a-number", "9999999"):
+        connection = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=2)
+        connection.request("POST", "/codes", headers={"Content-Length": value})
+        assert connection.getresponse().status == 400
+        connection.close()
+    print("✓ capacity_and_invalid_lengths")
+
+
 if __name__ == "__main__":
     server = start_server()
     try:
-        test_round_trip()
-        test_invalid_payload()
-        test_missing_token()
-        test_nonexistent_code()
-        test_health()
-        test_case_insensitive()
+        for test in (test_round_trip, test_invalid_payload, test_missing_token,
+                     test_nonexistent_code, test_health, test_case_insensitive,
+                     test_expiry_and_no_store, test_rate_limits, test_capacity_and_invalid_lengths):
+            with _lock:
+                _rates.clear()
+                _codes.clear()
+            test()
         print("\nAll tests passed ✓")
     finally:
         server.shutdown()

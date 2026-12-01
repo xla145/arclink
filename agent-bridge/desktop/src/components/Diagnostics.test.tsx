@@ -130,3 +130,90 @@ test("cancelled export is neutral", async () => {
   expect(await screen.findByText("已取消导出")).toBeVisible();
   expect(screen.queryByText("最近日志已导出")).not.toBeInTheDocument();
 });
+
+test("relay read failure blocks saving until explicit read retry succeeds", async () => {
+  const api = previewBridge("normal");
+  api.getNetworkSettings = vi
+    .fn()
+    .mockRejectedValueOnce({
+      code: "credential_error",
+      message: "中继钥匙串不可用",
+    })
+    .mockResolvedValue({
+      enabled: true,
+      relay_url: "https://relay.example/",
+      has_access_key: true,
+    });
+  api.updateNetworkSettings = vi.fn();
+  render(
+    <SettingsPanel
+      api={api}
+      snapshot={await api.snapshot()}
+      onExit={() => {}}
+      onSaved={() => {}}
+      onLogs={() => {}}
+    />,
+  );
+  expect(screen.getByRole("button", { name: "保存中继设置" })).toBeDisabled();
+  expect(await screen.findByText("中继钥匙串不可用")).toBeVisible();
+  expect(screen.getByRole("switch", { name: "启用中继" })).toBeDisabled();
+  fireEvent.click(screen.getByRole("button", { name: "重新读取中继设置" }));
+  await waitFor(() =>
+    expect(screen.getByRole("button", { name: "保存中继设置" })).toBeEnabled(),
+  );
+  expect(screen.getByLabelText("中继地址")).toHaveValue(
+    "https://relay.example/",
+  );
+  expect(api.updateNetworkSettings).not.toHaveBeenCalled();
+});
+
+test("relay save retains same-origin key with null and exposes origin-change rejection", async () => {
+  const api = previewBridge("normal");
+  const original = {
+    enabled: true,
+    relay_url: "https://relay.example/",
+    has_access_key: true,
+  };
+  api.getNetworkSettings = vi.fn().mockResolvedValue(original);
+  api.updateNetworkSettings = vi
+    .fn()
+    .mockResolvedValueOnce(original)
+    .mockRejectedValueOnce({
+      code: "relay_key_required",
+      message: "新中继需要新密钥",
+    })
+    .mockResolvedValueOnce({ ...original, relay_url: "https://new.example/" });
+  render(
+    <SettingsPanel
+      api={api}
+      snapshot={await api.snapshot()}
+      onExit={() => {}}
+      onSaved={() => {}}
+      onLogs={() => {}}
+    />,
+  );
+  await screen.findByLabelText("中继地址");
+  fireEvent.click(screen.getByRole("button", { name: "保存中继设置" }));
+  await screen.findByRole("button", { name: "已保存" });
+  expect(api.updateNetworkSettings).toHaveBeenNthCalledWith(1, {
+    enabled: true,
+    relay_url: original.relay_url,
+    access_key: null,
+  });
+  fireEvent.change(screen.getByLabelText("中继地址"), {
+    target: { value: "https://new.example/" },
+  });
+  fireEvent.click(screen.getByRole("button", { name: "保存中继设置" }));
+  expect(await screen.findByText("新中继需要新密钥")).toBeVisible();
+  fireEvent.change(screen.getByLabelText(/访问密钥/), {
+    target: { value: "new-fixture-key" },
+  });
+  fireEvent.click(screen.getByRole("button", { name: "保存中继设置" }));
+  await screen.findByRole("button", { name: "已保存" });
+  expect(api.updateNetworkSettings).toHaveBeenNthCalledWith(3, {
+    enabled: true,
+    relay_url: "https://new.example/",
+    access_key: "new-fixture-key",
+  });
+  expect(screen.getByLabelText(/访问密钥/)).toHaveValue("");
+});

@@ -1,11 +1,10 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { controllerBridge, type ControllerBridge } from "../controllerBridge";
-import type { ControllerDevice, ControllerDeviceEvent } from "../controllerTypes";
 import type {
-  BridgeError,
-  ManagedProject,
-  ManagedThread,
-} from "../types";
+  ControllerDevice,
+  ControllerDeviceEvent,
+} from "../controllerTypes";
+import type { BridgeError, ManagedProject, ManagedThread } from "../types";
 import { Icon } from "./Icons";
 import { ConfirmDialog, EmptyState } from "./Common";
 import { ConsoleChat } from "./ConsoleChat";
@@ -95,8 +94,17 @@ export function ConsoleView({
   const [projectId, setProjectId] = useState("");
   const [threads, setThreads] = useState<ManagedThread[]>([]);
   const [threadId, setThreadId] = useState("");
-  // Multi-tab: each open tab is a { id, threadId, label, status }
-  const [tabs, setTabs] = useState<Array<{ id: string; threadId: string; label: string; status: string }>>([]);
+  // A tab keeps its owner even when the device/project browser changes.
+  const [tabs, setTabs] = useState<
+    Array<{
+      id: string;
+      deviceId: string;
+      projectId: string;
+      threadId: string;
+      label: string;
+      status: string;
+    }>
+  >([]);
   const [activeTabId, setActiveTabId] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -116,7 +124,9 @@ export function ConsoleView({
   const [newThreadProvider, setNewThreadProvider] = useState("codex");
   const [claudeSupported, setClaudeSupported] = useState(false);
 
-  const generation = useRef(0);
+  const projectsOwner = useRef("");
+  const selection = useRef({ deviceId, projectId });
+  selection.current = { deviceId, projectId };
 
   const device = devices.find((d) => d.device_id === deviceId);
   const project = projects.find((p) => p.id === projectId);
@@ -125,46 +135,88 @@ export function ConsoleView({
       ? pairText.replace(/[^A-Z0-9]/g, "").length === 6
       : pairText.trim().length > 0;
 
-  const openTab = useCallback((tid: string, label?: string) => {
-    // If already open, just switch to it
-    const existing = tabs.find((t) => t.threadId === tid);
-    if (existing) {
-      setActiveTabId(existing.id);
+  const openTab = useCallback(
+    (tid: string, label?: string) => {
+      // If already open, just switch to it
+      const existing = tabs.find(
+        (t) =>
+          t.deviceId === deviceId &&
+          t.projectId === projectId &&
+          t.threadId === tid,
+      );
+      if (existing) {
+        setActiveTabId(existing.id);
+        setThreadId(tid);
+        setStage("chat");
+        return;
+      }
+      if (tabs.filter((tab) => tab.deviceId === deviceId).length >= 4) {
+        setError("每台设备最多打开 4 个对话标签，请先关闭一个再打开新对话。");
+        return;
+      }
+      const tabId = crypto.randomUUID();
+      const thread = threads.find((t) => t.id === tid);
+      setTabs((prev) => [
+        ...prev,
+        {
+          id: tabId,
+          deviceId,
+          projectId,
+          threadId: tid,
+          label: label ?? thread?.title ?? "对话",
+          status: thread?.status ?? "idle",
+        },
+      ]);
+      setActiveTabId(tabId);
       setThreadId(tid);
       setStage("chat");
-      return;
-    }
-    const tabId = crypto.randomUUID();
-    const thread = threads.find((t) => t.id === tid);
-    setTabs((prev) => [...prev, { id: tabId, threadId: tid, label: label ?? thread?.title ?? "对话", status: thread?.status ?? "idle" }]);
-    setActiveTabId(tabId);
-    setThreadId(tid);
-    setStage("chat");
-  }, [tabs, threads]);
+    },
+    [tabs, threads, deviceId, projectId],
+  );
 
-  const closeTab = useCallback((tabId: string) => {
-    setTabs((prev) => {
-      const idx = prev.findIndex((t) => t.id === tabId);
-      const next = prev.filter((t) => t.id !== tabId);
+  const closeTab = useCallback(
+    (tabId: string) => {
+      const idx = tabs.findIndex((t) => t.id === tabId);
+      const next = tabs.filter((t) => t.id !== tabId);
+      setTabs(next);
       if (activeTabId === tabId) {
-        // Switch to adjacent tab or clear
         const newActive = next[Math.min(idx, next.length - 1)];
         setActiveTabId(newActive?.id ?? "");
         setThreadId(newActive?.threadId ?? "");
         if (!newActive) setStage("threads");
       }
-      return next;
-    });
-  }, [activeTabId]);
+    },
+    [activeTabId, tabs],
+  );
 
-  const switchTab = useCallback((tabId: string) => {
-    const tab = tabs.find((t) => t.id === tabId);
-    if (tab) {
-      setActiveTabId(tabId);
-      setThreadId(tab.threadId);
-      setStage("chat");
+  // Device removal closes only its tabs and stops their sync loops.
+  useEffect(() => {
+    setTabs((prev) => {
+      const next = prev.filter((tab) =>
+        devices.some((d) => d.device_id === tab.deviceId),
+      );
+      return next.length === prev.length ? prev : next;
+    });
+  }, [devices]);
+  useEffect(() => {
+    if (activeTabId && !tabs.some((tab) => tab.id === activeTabId)) {
+      setActiveTabId(tabs[0]?.id ?? "");
+      setThreadId(tabs[0]?.threadId ?? "");
+      if (!tabs.length) setStage("threads");
     }
-  }, [tabs]);
+  }, [tabs, activeTabId]);
+
+  const switchTab = useCallback(
+    (tabId: string) => {
+      const tab = tabs.find((t) => t.id === tabId);
+      if (tab) {
+        setActiveTabId(tabId);
+        setThreadId(tab.threadId);
+        setStage("chat");
+      }
+    },
+    [tabs],
+  );
 
   const openPairing = useCallback(() => {
     setPairing(true);
@@ -221,7 +273,14 @@ export function ConsoleView({
     };
     window.addEventListener("keydown", onKeyDown, true);
     return () => window.removeEventListener("keydown", onKeyDown, true);
-  }, [closePairing, creatingProject, creatingThread, pairing, removeTarget, stage]);
+  }, [
+    closePairing,
+    creatingProject,
+    creatingThread,
+    pairing,
+    removeTarget,
+    stage,
+  ]);
 
   // --- load devices ---
   useEffect(() => {
@@ -264,7 +323,11 @@ export function ConsoleView({
         );
       })
       .then((fn) => {
-        unsub = fn;
+        if (cancelled) fn();
+        else unsub = fn;
+      })
+      .catch((cause) => {
+        if (!cancelled) setError(normalizeError(cause).message);
       });
     return () => {
       cancelled = true;
@@ -276,14 +339,18 @@ export function ConsoleView({
   // --- load projects when device changes ---
   useEffect(() => {
     let cancelled = false;
+    projectsOwner.current = "";
     setProjects([]);
     setProjectId("");
     setCreatingProject(false);
+    setClaudeSupported(false);
+    setNewThreadProvider("codex");
     if (!deviceId) return;
     const load = async () => {
       try {
         const list = await api.listProjects(deviceId);
         if (!cancelled) {
+          projectsOwner.current = deviceId;
           setProjects(list);
           setProjectId((prev) =>
             list.some((p) => p.id === prev) ? prev : (list[0]?.id ?? ""),
@@ -315,7 +382,7 @@ export function ConsoleView({
     setThreads([]);
     setThreadId("");
     setCreatingThread(false);
-    if (!projectId || !deviceId) return;
+    if (!projectId || !deviceId || projectsOwner.current !== deviceId) return;
     const load = async () => {
       try {
         const list = await api.listThreads(deviceId, projectId);
@@ -338,10 +405,15 @@ export function ConsoleView({
       if (busy) return;
       setBusy(true);
       setError(null);
+      const owner = selection.current;
       try {
         await op();
       } catch (e) {
-        setError(normalizeError(e).message);
+        if (
+          selection.current.deviceId === owner.deviceId &&
+          selection.current.projectId === owner.projectId
+        )
+          setError(normalizeError(e).message);
       } finally {
         setBusy(false);
       }
@@ -379,7 +451,7 @@ export function ConsoleView({
       const list = await api.listDevices();
       setDevices(list);
       setRemoveTarget(null);
-      if (deviceId === targetId) {
+      if (selection.current.deviceId === targetId) {
         setDeviceId(list[0]?.device_id ?? "");
         setProjectId("");
         setThreadId("");
@@ -462,7 +534,9 @@ export function ConsoleView({
                     className="console-pair-code-input"
                     placeholder="ABC-123"
                     value={pairText}
-                    onChange={(e) => setPairText(formatPairCode(e.target.value))}
+                    onChange={(e) =>
+                      setPairText(formatPairCode(e.target.value))
+                    }
                     maxLength={7}
                     autoComplete="off"
                     spellCheck={false}
@@ -654,7 +728,9 @@ export function ConsoleView({
                         newProjectPath.trim(),
                         newProjectName.trim(),
                       );
-                      setProjects(await api.listProjects(deviceId));
+                      const updated = await api.listProjects(deviceId);
+                      if (selection.current.deviceId !== deviceId) return;
+                      setProjects(updated);
                       setProjectId(created.id);
                       setCreatingProject(false);
                       setNewProjectName("");
@@ -808,7 +884,16 @@ export function ConsoleView({
                         newThreadProvider,
                         newThreadTitle.trim() || "新对话",
                       );
-                      setThreads(await api.listThreads(deviceId, projectId));
+                      const updated = await api.listThreads(
+                        deviceId,
+                        projectId,
+                      );
+                      if (
+                        selection.current.deviceId !== deviceId ||
+                        selection.current.projectId !== projectId
+                      )
+                        return;
+                      setThreads(updated);
                       openTab(created.id, created.title);
                       setNewThreadTitle("");
                       setCreatingThread(false);
@@ -931,7 +1016,7 @@ export function ConsoleView({
                   <div
                     key={tab.id}
                     className={`console-tab ${tab.id === activeTabId ? "active" : ""}`}
-                    title={tab.label}
+                    title={`${devices.find((d) => d.device_id === tab.deviceId)?.name ?? "远程设备"} · ${tab.label}`}
                   >
                     <button
                       type="button"
@@ -940,7 +1025,9 @@ export function ConsoleView({
                       className="console-tab-trigger"
                       onClick={() => switchTab(tab.id)}
                     >
-                      {active(tab.status) && <span className="status-dot connecting" />}
+                      {active(tab.status) && (
+                        <span className="status-dot connecting" />
+                      )}
                       <span className="console-tab-label">{tab.label}</span>
                     </button>
                     <button
@@ -972,16 +1059,29 @@ export function ConsoleView({
                   className="console-tab-panel"
                   hidden={tab.id !== activeTabId}
                 >
-                  {/* Only render active + adjacent tabs to save resources */}
-                  {(tab.id === activeTabId) && (
-                    <ConsoleChat
-                      api={api}
-                      deviceId={deviceId}
-                      threadId={tab.threadId}
-                      onTitle={(title) => setTabs((prev) => prev.map((t) => t.id === tab.id ? { ...t, label: title } : t))}
-                      onStatus={(status) => setTabs((prev) => prev.map((t) => t.id === tab.id ? { ...t, status } : t))}
-                    />
-                  )}
+                  {/* Hidden tabs retain drafts, pending outcomes and their own sync loop. */}
+                  <ConsoleChat
+                    api={api}
+                    deviceId={tab.deviceId}
+                    deviceName={
+                      devices.find((d) => d.device_id === tab.deviceId)?.name
+                    }
+                    threadId={tab.threadId}
+                    onTitle={(title) =>
+                      setTabs((prev) =>
+                        prev.map((t) =>
+                          t.id === tab.id ? { ...t, label: title } : t,
+                        ),
+                      )
+                    }
+                    onStatus={(status) =>
+                      setTabs((prev) =>
+                        prev.map((t) =>
+                          t.id === tab.id ? { ...t, status } : t,
+                        ),
+                      )
+                    }
+                  />
                 </div>
               ))}
             </div>

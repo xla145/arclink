@@ -1,8 +1,16 @@
 import { expect, test, vi } from "vitest";
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import {
+  act,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+} from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { ConsoleView } from "./ConsoleView";
 import { previewControllerBridge } from "../preview";
+import { controllerBridge } from "../controllerBridge";
+import type { ManagedProject } from "../types";
 import type { ControllerDevice } from "../controllerTypes";
 
 test("empty state opens pairing, auto-formats pair code, and pairs a device", async () => {
@@ -55,9 +63,10 @@ test("empty state opens pairing, auto-formats pair code, and pairs a device", as
 
 test("switching pair mode clears input/error and Escape closes pairing sheet", async () => {
   const api = previewControllerBridge("console-empty");
-  api.pairByCode = vi
-    .fn()
-    .mockRejectedValue({ code: "code_expired", message: "配对码已过期，请重新获取。" });
+  api.pairByCode = vi.fn().mockRejectedValue({
+    code: "code_expired",
+    message: "配对码已过期，请重新获取。",
+  });
 
   const { container } = render(<ConsoleView api={api} />);
   await userEvent.click(
@@ -146,7 +155,232 @@ test("removing a remote device requires confirmation and refreshes list", async 
       screen.queryByRole("button", { name: /^Mac Studio（办公室）/ }),
     ).not.toBeInTheDocument(),
   );
+  expect(screen.getByRole("button", { name: /^MacBook Pro 16/ })).toBeVisible();
+});
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((done) => {
+    resolve = done;
+  });
+  return { promise, resolve };
+}
+function fixture() {
+  return {
+    ...controllerBridge,
+    listDevices: vi.fn().mockResolvedValue([
+      { device_id: "one", name: "Mac One", state: "connected" },
+      { device_id: "two", name: "Mac Two", state: "connected" },
+    ]),
+    subscribe: vi.fn().mockResolvedValue(() => {}),
+    listProjects: vi
+      .fn()
+      .mockImplementation(async (id: string) => [
+        { id: id + "-project", name: id + " project" },
+      ]),
+    describeEnvironment: vi.fn().mockResolvedValue({ capabilities: [] }),
+    listThreads: vi.fn().mockResolvedValue([]),
+  };
+}
+
+test("unmount cleans a subscription that resolves late", async () => {
+  const api = fixture();
+  const pending = deferred<() => void>();
+  api.subscribe.mockReturnValue(pending.promise);
+  const view = render(<ConsoleView api={api} />);
+  const dispose = vi.fn();
+  view.unmount();
+  await act(async () => pending.resolve(dispose));
+  expect(dispose).toHaveBeenCalledTimes(1);
+});
+
+test("late project creation on old Mac cannot change new Mac project list", async () => {
+  const api = fixture();
+  const creation = deferred<ManagedProject>();
+  const createProject = vi.fn().mockReturnValue(creation.promise);
+  const view = render(<ConsoleView api={{ ...api, createProject }} />);
+  await screen.findByRole("button", { name: "one project" });
+  fireEvent.click(screen.getAllByRole("button", { name: "+ 添加" })[0]);
+  fireEvent.change(screen.getByLabelText("项目名称"), {
+    target: { value: "Old creation" },
+  });
+  fireEvent.change(screen.getByLabelText("远程目录路径"), {
+    target: { value: "/tmp/old" },
+  });
+  fireEvent.click(screen.getByRole("button", { name: "创建" }));
+  await waitFor(() => expect(createProject).toHaveBeenCalled());
+  fireEvent.click(screen.getByRole("button", { name: /^Mac Two/ }));
+  await screen.findByRole("button", { name: "two project" });
+  await act(async () =>
+    creation.resolve({
+      id: "old-created",
+      name: "Old creation",
+      canonical_root: "/tmp",
+      created_at: "now",
+      updated_at: "now",
+    }),
+  );
   expect(
-    screen.getByRole("button", { name: /^MacBook Pro 16/ }),
-  ).toBeVisible();
+    screen.getByRole("button", { name: "two project" }),
+  ).toBeInTheDocument();
+  expect(
+    screen.queryByRole("button", { name: "one project" }),
+  ).not.toBeInTheDocument();
+  expect(view.container.querySelector("button button")).toBeNull();
+});
+
+test("tabs retain device ownership, drafts and one sync loop while browsing other Macs", async () => {
+  const api = previewControllerBridge("console");
+  const sample = await api.threadSnapshot("", "");
+  // Deliberately collide IDs across devices; ownership must not depend on UUID luck.
+  api.listThreads = vi.fn(async (id) => [
+    { ...sample.thread, id: "same-thread", title: id + " chat" },
+  ]);
+  api.threadSnapshot = vi.fn(async (id) => ({
+    ...sample,
+    thread: { ...sample.thread, id: "same-thread", title: id + " chat" },
+    messages: [],
+    runs: [],
+    approvals: [],
+  }));
+  api.threadWait = vi.fn(() => new Promise<never>(() => {}));
+  api.threadSend = vi.fn().mockResolvedValue(null);
+  const view = render(<ConsoleView api={api} />);
+  fireEvent.click(
+    await screen.findByRole("button", { name: /^preview-mac-1 chat/ }),
+  );
+  const first = await screen.findByRole("textbox");
+  fireEvent.change(first, { target: { value: "first draft" } });
+  fireEvent.click(screen.getByRole("button", { name: /^MacBook Pro 16/ }));
+  fireEvent.click(
+    await screen.findByRole("button", { name: /^preview-mac-2 chat/ }),
+  );
+  const second = await screen.findByRole("textbox");
+  fireEvent.change(second, { target: { value: "second draft" } });
+  expect(api.threadSnapshot).toHaveBeenCalledTimes(2);
+  fireEvent.click(screen.getByRole("tab", { name: "preview-mac-1 chat" }));
+  expect(screen.getByRole("textbox")).toHaveValue("first draft");
+  fireEvent.click(screen.getByRole("button", { name: "发送" }));
+  await waitFor(() =>
+    expect(api.threadSend).toHaveBeenCalledWith(
+      "preview-mac-1",
+      expect.any(String),
+      "same-thread",
+      expect.any(String),
+      "first draft",
+      "1",
+    ),
+  );
+  fireEvent.click(screen.getByRole("tab", { name: "preview-mac-2 chat" }));
+  expect(screen.getByRole("textbox")).toHaveValue("second draft");
+  expect(api.threadSnapshot).toHaveBeenCalledTimes(2);
+  expect(view.container.querySelector("button button")).toBeNull();
+});
+
+test("stop and approval stay on the tab owner after selecting a different device", async () => {
+  const api = previewControllerBridge("console");
+  const sample = await api.threadSnapshot("", "");
+  sample.runs = [
+    {
+      id: "run",
+      thread_id: sample.thread.id,
+      status: "waiting_approval",
+      revision: "1",
+    },
+  ];
+  sample.approvals = [
+    {
+      id: "approval",
+      run_id: "run",
+      state: "pending",
+      kind: "command",
+      target: "fixture",
+      detail: "fixture",
+    },
+  ];
+  api.threadSnapshot = vi.fn().mockResolvedValue(sample);
+  api.threadWait = vi.fn(() => new Promise<never>(() => {}));
+  api.threadInterrupt = vi.fn().mockResolvedValue(null);
+  api.threadApproval = vi.fn().mockResolvedValue(null);
+  render(<ConsoleView api={api} />);
+  fireEvent.click(
+    await screen.findByRole("button", { name: /检查桌面端控制台布局/ }),
+  );
+  await screen.findByRole("button", { name: "停止" });
+  fireEvent.click(screen.getByRole("button", { name: /^MacBook Pro 16/ }));
+  fireEvent.click(screen.getByRole("button", { name: "停止" }));
+  await waitFor(() =>
+    expect(api.threadInterrupt).toHaveBeenCalledWith(
+      "preview-mac-1",
+      expect.any(String),
+      sample.thread.id,
+    ),
+  );
+  await waitFor(() =>
+    expect(screen.getByRole("button", { name: "批准" })).toBeEnabled(),
+  );
+  fireEvent.click(screen.getByRole("button", { name: "批准" }));
+  await waitFor(() =>
+    expect(api.threadApproval).toHaveBeenCalledWith(
+      "preview-mac-1",
+      expect.any(String),
+      sample.thread.id,
+      "approval",
+      true,
+    ),
+  );
+});
+
+test("per-device tab limit preserves existing tabs and frees capacity after closing", async () => {
+  const api = previewControllerBridge("console");
+  const sample = await api.threadSnapshot("", "");
+  const threads = Array.from({ length: 5 }, (_, i) => ({
+    ...sample.thread,
+    id: `thread-${i}`,
+    title: `Conversation ${i}`,
+  }));
+  api.listThreads = vi.fn(async () => threads);
+  api.threadSnapshot = vi.fn(async (_device, tid) => ({
+    ...sample,
+    thread: threads.find((t) => t.id === tid)!,
+    messages: [],
+  }));
+  api.threadWait = vi.fn(() => new Promise<never>(() => {}));
+  render(<ConsoleView api={api} />);
+  for (let i = 0; i < 4; i++) {
+    fireEvent.click(
+      await screen.findByRole("button", {
+        name: new RegExp(`^Conversation ${i}`),
+      }),
+    );
+    await screen.findByRole("tab", { name: `Conversation ${i}` });
+  }
+  fireEvent.click(screen.getByRole("button", { name: /^Conversation 4/ }));
+  expect(await screen.findByRole("alert")).toHaveTextContent("最多打开 4 个");
+  expect(screen.getAllByRole("tab")).toHaveLength(4);
+  expect(api.threadSnapshot).toHaveBeenCalledTimes(4);
+  fireEvent.click(screen.getByRole("button", { name: /^Conversation 0/ }));
+  expect(screen.getByRole("tab", { name: "Conversation 0" })).toHaveAttribute(
+    "aria-selected",
+    "true",
+  );
+  fireEvent.click(screen.getByRole("button", { name: "关闭 Conversation 0" }));
+  fireEvent.click(screen.getByRole("button", { name: /^Conversation 4/ }));
+  expect(
+    await screen.findByRole("tab", { name: "Conversation 4" }),
+  ).toHaveAttribute("aria-selected", "true");
+  expect(screen.getAllByRole("tab")).toHaveLength(4);
+});
+
+test("event subscription errors are visible without preventing device reads", async () => {
+  const api = fixture();
+  api.subscribe.mockRejectedValue({
+    code: "native_error",
+    message: "设备事件暂不可用",
+  });
+  render(<ConsoleView api={api} />);
+  expect(await screen.findByRole("alert")).toHaveTextContent(
+    "设备事件暂不可用",
+  );
+  expect(await screen.findByRole("button", { name: /^Mac One/ })).toBeVisible();
 });

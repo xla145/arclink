@@ -34,6 +34,9 @@ export function SettingsPanel({
   const [relayEnabled, setRelayEnabled] = useState(false);
   const [relaySaving, setRelaySaving] = useState(false);
   const [relaySaved, setRelaySaved] = useState(false);
+  const [relayLoading, setRelayLoading] = useState(true);
+  const [relayReadFailed, setRelayReadFailed] = useState(false);
+  const [relayReload, setRelayReload] = useState(0);
   const [busy, setBusy] = useState(false);
   const [saved, setSaved] = useState(false);
   const [error, setError] = useState<BridgeError | null>(null);
@@ -62,23 +65,37 @@ export function SettingsPanel({
         });
     };
     readAwake();
-    void api
-      .getNetworkSettings()
-      .then((ns) => {
-        if (live) {
-          setRelay(ns);
-          setRelayUrl(ns.relay_url);
-          setRelayEnabled(ns.enabled);
-          setRelayKey(""); // Key is never returned; empty means "keep existing"
-        }
-      })
-      .catch(() => {});
     window.addEventListener("focus", readAwake);
     return () => {
       live = false;
       window.removeEventListener("focus", readAwake);
     };
   }, [api]);
+  useEffect(() => {
+    let live = true;
+    setRelayLoading(true);
+    setRelayReadFailed(false);
+    void api
+      .getNetworkSettings()
+      .then((ns) => {
+        if (!live) return;
+        setRelay(ns);
+        setRelayUrl(ns.relay_url);
+        setRelayEnabled(ns.enabled);
+        setRelayKey("");
+      })
+      .catch((cause) => {
+        if (!live) return;
+        setRelayReadFailed(true);
+        setError(normalizeError(cause));
+      })
+      .finally(() => {
+        if (live) setRelayLoading(false);
+      });
+    return () => {
+      live = false;
+    };
+  }, [api, relayReload]);
   async function reloadAwake() {
     setAwakeLoading(true);
     setError(null);
@@ -91,6 +108,7 @@ export function SettingsPanel({
     }
   }
   async function saveRelay() {
+    if (!relay || relayLoading || relayReadFailed || relaySaving) return;
     setRelaySaving(true);
     setRelaySaved(false);
     setError(null);
@@ -98,7 +116,7 @@ export function SettingsPanel({
       const result = await api.updateNetworkSettings({
         enabled: relayEnabled,
         relay_url: relayUrl.trim(),
-        access_key: relayKey.trim() || null, // null = keep existing
+        access_key: relayKey || null, // null = keep existing
       });
       setRelay(result);
       setRelayUrl(result.relay_url);
@@ -275,6 +293,19 @@ export function SettingsPanel({
           </div>
         </div>
         <h3 className="settings-subheading">中继网络</h3>
+        {relayLoading && <p role="status">正在读取中继设置…</p>}
+        {relayReadFailed && (
+          <button
+            type="button"
+            className="text-button"
+            onClick={() => {
+              setError(null);
+              setRelayReload((value) => value + 1);
+            }}
+          >
+            重新读取中继设置
+          </button>
+        )}
         <div className="settings-group">
           <div className="settings-item setting-row">
             <div>
@@ -291,7 +322,7 @@ export function SettingsPanel({
               aria-checked={relayEnabled}
               aria-label="启用中继"
               className={`switch ${relayEnabled ? "enabled" : ""}`}
-              disabled={relaySaving}
+              disabled={relaySaving || relayLoading || relayReadFailed}
               onClick={() => {
                 setRelayEnabled((v) => !v);
                 setRelaySaved(false);
@@ -306,6 +337,7 @@ export function SettingsPanel({
                 <label htmlFor="relay-url">中继地址</label>
                 <input
                   id="relay-url"
+                  disabled={relaySaving || relayLoading || relayReadFailed}
                   value={relayUrl}
                   placeholder="https://iroh.classktv.com/"
                   onChange={(e) => {
@@ -323,6 +355,7 @@ export function SettingsPanel({
                 </label>
                 <input
                   id="relay-key"
+                  disabled={relaySaving || relayLoading || relayReadFailed}
                   type="password"
                   value={relayKey}
                   placeholder={
@@ -342,7 +375,13 @@ export function SettingsPanel({
           <div className="settings-item">
             <button
               className="button secondary compact"
-              disabled={relaySaving || relaySaved}
+              disabled={
+                !relay ||
+                relayLoading ||
+                relayReadFailed ||
+                relaySaving ||
+                relaySaved
+              }
               onClick={() => void saveRelay()}
             >
               {relaySaved ? "已保存" : relaySaving ? "保存中…" : "保存中继设置"}
@@ -350,7 +389,7 @@ export function SettingsPanel({
           </div>
         </div>
         <p className="settings-note">
-          配置私有中继后，配对邀请会自动包含中继地址和密钥，远程设备可跨网络连接。
+          配置私有中继后，配对邀请会自动包含中继地址和密钥，远程设备可跨网络连接。更换地址时需重新填写密钥；已有远程设备需重新导入邀请以更新连接信息。
         </p>
       </section>
       <section className="settings-section">

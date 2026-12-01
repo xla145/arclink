@@ -79,43 +79,14 @@ pub async fn start_pairing(app: AppHandle, window: WebviewWindow) -> Result<Pair
             .map_err(|_| native_error("无法读取中继配置。"))??;
     let mut network = settings.network()?;
     if let Some(server) = state.network.lock().await.as_ref() {
-        if network.hints.relay_url.is_none() {
-            // Share the actual default home relay too. On a cellular network,
-            // saved LAN addresses and endpoint discovery alone may be unusable.
-            network.hints.relay_url = server
+        network = settings.invitation_network(
+            server
                 .endpoint()
                 .addr()
                 .relay_urls()
                 .next()
-                .map(ToString::to_string);
-        }
-        // When the relay URL was back-filled from the running server but the
-        // stored settings had `enabled: false`, the access key is None. Carry
-        // it from the stored settings so the invitation is complete.
-        if network.hints.relay_url.is_some() && network.relay_access_key.is_none() {
-            network.relay_access_key = settings.access_key.clone();
-        }
-        // Safety: if we have a private relay URL but still no access key,
-        // the invitation would be unusable. Fall back to omitting the relay
-        // entirely so the peer attempts direct connectivity or public relays.
-        if network.hints.relay_url.is_some()
-            && network.relay_access_key.is_none()
-            && network
-                .hints
-                .relay_url
-                .as_deref()
-                .is_some_and(|u| u != bridge_network::DEFAULT_PRIVATE_RELAY || {
-                    // If this IS the configured private relay but has no key,
-                    // it's not usable via the invitation.
-                    true
-                })
-        {
-            // Keep the URL but log a warning — it may still be a public relay.
-            log::warn!(
-                "Pairing invitation includes relay {} without an access key",
-                network.hints.relay_url.as_deref().unwrap_or("?")
-            );
-        }
+                .map(ToString::to_string),
+        )?;
         network.hints.direct_addresses = server
             .endpoint()
             .addr()
@@ -303,14 +274,19 @@ pub struct PairCode {
 #[tauri::command]
 pub async fn publish_pair_code(app: AppHandle) -> Result<PairCode> {
     let state = app.state::<AppState>();
-    let invitation = state.invitation.lock().await;
-    let session = invitation
-        .as_ref()
-        .ok_or_else(|| native_error("请先点击「配对新设备」生成邀请。"))?;
-
-    let payload = &session.qr_payload;
-
-    let client = reqwest::Client::new();
+    let payload = {
+        let invitation = state.invitation.lock().await;
+        invitation
+            .as_ref()
+            .ok_or_else(|| native_error("请先点击「配对新设备」生成邀请。"))?
+            .qr_payload
+            .clone()
+    };
+    // Cancellation must not wait for the network request while holding the invitation lock.
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(20))
+        .build()
+        .map_err(|_| native_error("无法创建配对中转连接。"))?;
     let response = client
         .post(format!("{PAIR_RELAY_URL}/codes"))
         .header("Content-Type", "application/json")
