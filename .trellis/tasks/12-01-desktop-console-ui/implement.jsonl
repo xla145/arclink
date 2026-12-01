@@ -1,0 +1,6 @@
+{"file": "agent-bridge/desktop/src/App.tsx", "reason": "Main app shell — add console tab entry point here"}
+{"file": "agent-bridge/desktop/src/bridge.ts", "reason": "Existing bridge API — pattern for controllerBridge"}
+{"file": "agent-bridge/desktop/src/components/ManagedWorkspace.tsx", "reason": "Existing managed thread chat — reuse logic"}
+{"file": "agent-bridge/desktop/src/managedState.ts", "reason": "Thread replay merge — shared with controller"}
+{"file": "agent-bridge/desktop/src/types.ts", "reason": "Existing type definitions"}
+{"file": "agent-bridge/desktop/src-tauri/src/controller/commands.rs", "reason": "Controller Tauri commands to call"}
