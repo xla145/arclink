@@ -1,18 +1,16 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { controllerBridge, type ControllerBridge } from "../controllerBridge";
-import {
-  applyThreadReplay,
-  UnsupportedThreadSchemaError,
-} from "../managedState";
 import type { ControllerDevice, ControllerDeviceEvent } from "../controllerTypes";
 import type {
   BridgeError,
   ManagedProject,
   ManagedThread,
-  ThreadSnapshot,
 } from "../types";
 import { Icon } from "./Icons";
-import { ErrorBanner, EmptyState } from "./Common";
+import { ConfirmDialog, EmptyState } from "./Common";
+import { ConsoleChat } from "./ConsoleChat";
+
+type ConsoleStage = "devices" | "projects" | "threads" | "chat";
 
 const newId = () => crypto.randomUUID();
 const providerLabel = (p: string) =>
@@ -33,57 +31,197 @@ const statusText = (s: string) =>
     failed: "执行失败",
   })[s] ?? s;
 
-function normalizeError(error: unknown): BridgeError {
-  if (typeof error === "object" && error !== null && "message" in error && typeof error.message === "string")
-    return { code: "code" in error && typeof error.code === "string" ? error.code : "unknown", message: error.message };
-  return { code: "unknown", message: typeof error === "string" ? error : "操作失败，请重试。" };
+function formatPairCode(raw: string): string {
+  const clean = raw
+    .toUpperCase()
+    .replace(/[^A-Z0-9]/g, "")
+    .slice(0, 6);
+  return clean.length > 3 ? `${clean.slice(0, 3)}-${clean.slice(3)}` : clean;
 }
 
-export function ConsoleView({ api = controllerBridge }: { api?: ControllerBridge }) {
+function deviceStatusTone(state: ControllerDevice["state"]): string {
+  if (state === "connected") return "online";
+  if (state === "connecting") return "connecting";
+  if (state === "failed") return "error";
+  return "offline";
+}
+
+function deviceStatusLabel(device: ControllerDevice): string {
+  if (device.state === "connected") {
+    return device.path_kind === "direct"
+      ? "在线 · 直连"
+      : device.path_kind === "relay"
+        ? "在线 · 中继"
+        : "在线";
+  }
+  if (device.state === "connecting") return "连接中";
+  if (device.state === "failed") return "连接失败";
+  return "离线";
+}
+
+function normalizeError(error: unknown): BridgeError {
+  if (
+    typeof error === "object" &&
+    error !== null &&
+    "message" in error &&
+    typeof error.message === "string"
+  ) {
+    return {
+      code:
+        "code" in error && typeof error.code === "string"
+          ? error.code
+          : "unknown",
+      message: error.message,
+    };
+  }
+  return {
+    code: "unknown",
+    message: typeof error === "string" ? error : "操作失败，请重试。",
+  };
+}
+
+export function ConsoleView({
+  api = controllerBridge,
+  initialPairing = false,
+}: {
+  api?: ControllerBridge;
+  initialPairing?: boolean;
+}) {
   // --- state ---
+  const [stage, setStage] = useState<ConsoleStage>("devices");
   const [devices, setDevices] = useState<ControllerDevice[]>([]);
   const [deviceId, setDeviceId] = useState("");
   const [projects, setProjects] = useState<ManagedProject[]>([]);
   const [projectId, setProjectId] = useState("");
   const [threads, setThreads] = useState<ManagedThread[]>([]);
   const [threadId, setThreadId] = useState("");
-  const [snapshot, setSnapshot] = useState<ThreadSnapshot | null>(null);
-  const [draft, setDraft] = useState("");
+  // Multi-tab: each open tab is a { id, threadId, label, status }
+  const [tabs, setTabs] = useState<Array<{ id: string; threadId: string; label: string; status: string }>>([]);
+  const [activeTabId, setActiveTabId] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [connected, setConnected] = useState(false);
-  const [uncertain, setUncertain] = useState(false);
-  const [pairing, setPairing] = useState(false);
+  const [pairing, setPairing] = useState(initialPairing);
   const [pairMode, setPairMode] = useState<"code" | "json">("code");
   const [pairText, setPairText] = useState("");
   const [pairBusy, setPairBusy] = useState(false);
   const [pairError, setPairError] = useState<string | null>(null);
+  const [removeTarget, setRemoveTarget] = useState<ControllerDevice | null>(
+    null,
+  );
   const [creatingProject, setCreatingProject] = useState(false);
   const [newProjectName, setNewProjectName] = useState("");
   const [newProjectPath, setNewProjectPath] = useState("");
+  const [creatingThread, setCreatingThread] = useState(false);
   const [newThreadTitle, setNewThreadTitle] = useState("");
   const [newThreadProvider, setNewThreadProvider] = useState("codex");
   const [claudeSupported, setClaudeSupported] = useState(false);
-  const [panel, setPanel] = useState<"chat" | "terminal">("chat");
 
   const generation = useRef(0);
-  const current = useRef<ThreadSnapshot | null>(null);
-  const pendingMessage = useRef<string | null>(null);
-  const messagesEnd = useRef<HTMLDivElement>(null);
 
   const device = devices.find((d) => d.device_id === deviceId);
-  const running = snapshot?.runs?.some((r) => active(r.status)) ?? false;
-  const uncertainRun = snapshot?.runs?.some((r) => r.status === "outcome_unknown") ?? false;
+  const project = projects.find((p) => p.id === projectId);
+  const pairReady =
+    pairMode === "code"
+      ? pairText.replace(/[^A-Z0-9]/g, "").length === 6
+      : pairText.trim().length > 0;
 
-  const publish = (next: ThreadSnapshot) => {
-    current.current = next;
-    setSnapshot(next);
-    if (pendingMessage.current && next.messages.some((m) => m.client_message_id === pendingMessage.current)) {
-      pendingMessage.current = null;
-      setUncertain(false);
-      setDraft("");
+  const openTab = useCallback((tid: string, label?: string) => {
+    // If already open, just switch to it
+    const existing = tabs.find((t) => t.threadId === tid);
+    if (existing) {
+      setActiveTabId(existing.id);
+      setThreadId(tid);
+      setStage("chat");
+      return;
     }
-  };
+    const tabId = crypto.randomUUID();
+    const thread = threads.find((t) => t.id === tid);
+    setTabs((prev) => [...prev, { id: tabId, threadId: tid, label: label ?? thread?.title ?? "对话", status: thread?.status ?? "idle" }]);
+    setActiveTabId(tabId);
+    setThreadId(tid);
+    setStage("chat");
+  }, [tabs, threads]);
+
+  const closeTab = useCallback((tabId: string) => {
+    setTabs((prev) => {
+      const idx = prev.findIndex((t) => t.id === tabId);
+      const next = prev.filter((t) => t.id !== tabId);
+      if (activeTabId === tabId) {
+        // Switch to adjacent tab or clear
+        const newActive = next[Math.min(idx, next.length - 1)];
+        setActiveTabId(newActive?.id ?? "");
+        setThreadId(newActive?.threadId ?? "");
+        if (!newActive) setStage("threads");
+      }
+      return next;
+    });
+  }, [activeTabId]);
+
+  const switchTab = useCallback((tabId: string) => {
+    const tab = tabs.find((t) => t.id === tabId);
+    if (tab) {
+      setActiveTabId(tabId);
+      setThreadId(tab.threadId);
+      setStage("chat");
+    }
+  }, [tabs]);
+
+  const openPairing = useCallback(() => {
+    setPairing(true);
+    setPairError(null);
+    setError(null);
+  }, []);
+
+  const closePairing = useCallback(() => {
+    if (pairBusy) return;
+    setPairing(false);
+    setPairText("");
+    setPairError(null);
+  }, [pairBusy]);
+
+  const switchPairMode = useCallback((mode: "code" | "json") => {
+    setPairMode(mode);
+    setPairText("");
+    setPairError(null);
+  }, []);
+
+  // --- keyboard back navigation ---
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== "Escape" || removeTarget) return;
+      if (pairing) {
+        event.preventDefault();
+        event.stopImmediatePropagation();
+        closePairing();
+        return;
+      }
+      if (creatingProject) {
+        event.preventDefault();
+        event.stopImmediatePropagation();
+        setCreatingProject(false);
+        return;
+      }
+      if (creatingThread) {
+        event.preventDefault();
+        event.stopImmediatePropagation();
+        setCreatingThread(false);
+        return;
+      }
+      if (window.innerWidth <= 768 && stage !== "devices") {
+        event.preventDefault();
+        event.stopImmediatePropagation();
+        setStage((prev) =>
+          prev === "chat"
+            ? "threads"
+            : prev === "threads"
+              ? "projects"
+              : "devices",
+        );
+      }
+    };
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => window.removeEventListener("keydown", onKeyDown, true);
+  }, [closePairing, creatingProject, creatingThread, pairing, removeTarget, stage]);
 
   // --- load devices ---
   useEffect(() => {
@@ -93,24 +231,46 @@ export function ConsoleView({ api = controllerBridge }: { api?: ControllerBridge
         const list = await api.listDevices();
         if (!cancelled) {
           setDevices(list);
-          setDeviceId((prev) => list.some((d) => d.device_id === prev) ? prev : list[0]?.device_id ?? "");
+          setDeviceId((prev) =>
+            list.some((d) => d.device_id === prev)
+              ? prev
+              : (list[0]?.device_id ?? ""),
+          );
+          if (!list.length) {
+            setStage("devices");
+          }
         }
-      } catch (e) { if (!cancelled) setError(normalizeError(e).message); }
+      } catch (e) {
+        if (!cancelled) setError(normalizeError(e).message);
+      }
     };
     void load();
     const timer = setInterval(() => void load(), 5000);
-    // Subscribe to state events for real-time updates.
     let unsub: (() => void) | undefined;
-    void api.subscribe((event: ControllerDeviceEvent) => {
-      setDevices((prev) =>
-        prev.map((d) =>
-          d.device_id === event.device_id
-            ? { ...d, state: event.state as ControllerDevice["state"], path_kind: (event.path_kind as ControllerDevice["path_kind"]) ?? d.path_kind }
-            : d,
-        ),
-      );
-    }).then((fn) => { unsub = fn; });
-    return () => { cancelled = true; clearInterval(timer); unsub?.(); };
+    void api
+      .subscribe((event: ControllerDeviceEvent) => {
+        setDevices((prev) =>
+          prev.map((d) =>
+            d.device_id === event.device_id
+              ? {
+                  ...d,
+                  state: event.state as ControllerDevice["state"],
+                  path_kind:
+                    (event.path_kind as ControllerDevice["path_kind"]) ??
+                    d.path_kind,
+                }
+              : d,
+          ),
+        );
+      })
+      .then((fn) => {
+        unsub = fn;
+      });
+    return () => {
+      cancelled = true;
+      clearInterval(timer);
+      unsub?.();
+    };
   }, [api]);
 
   // --- load projects when device changes ---
@@ -118,21 +278,35 @@ export function ConsoleView({ api = controllerBridge }: { api?: ControllerBridge
     let cancelled = false;
     setProjects([]);
     setProjectId("");
+    setCreatingProject(false);
     if (!deviceId) return;
     const load = async () => {
       try {
         const list = await api.listProjects(deviceId);
         if (!cancelled) {
           setProjects(list);
-          setProjectId((prev) => list.some((p) => p.id === prev) ? prev : list[0]?.id ?? "");
+          setProjectId((prev) =>
+            list.some((p) => p.id === prev) ? prev : (list[0]?.id ?? ""),
+          );
         }
-      } catch (e) { if (!cancelled) setError(normalizeError(e).message); }
+      } catch (e) {
+        if (!cancelled) setError(normalizeError(e).message);
+      }
     };
     void load();
-    // Check environment capabilities.
-    void api.describeEnvironment(deviceId).then((env) => { if (!cancelled) setClaudeSupported(env.capabilities.includes("managed_claude_v1")); }).catch(() => {});
+    void api
+      .describeEnvironment(deviceId)
+      .then((env) => {
+        if (!cancelled) {
+          setClaudeSupported(env.capabilities.includes("managed_claude_v1"));
+        }
+      })
+      .catch(() => {});
     const timer = setInterval(() => void load(), 5000);
-    return () => { cancelled = true; clearInterval(timer); };
+    return () => {
+      cancelled = true;
+      clearInterval(timer);
+    };
   }, [api, deviceId]);
 
   // --- load threads when project changes ---
@@ -140,219 +314,446 @@ export function ConsoleView({ api = controllerBridge }: { api?: ControllerBridge
     let cancelled = false;
     setThreads([]);
     setThreadId("");
+    setCreatingThread(false);
     if (!projectId || !deviceId) return;
     const load = async () => {
       try {
         const list = await api.listThreads(deviceId, projectId);
         if (!cancelled) setThreads(list);
-      } catch (e) { if (!cancelled) setError(normalizeError(e).message); }
+      } catch (e) {
+        if (!cancelled) setError(normalizeError(e).message);
+      }
     };
     void load();
     const timer = setInterval(() => void load(), 3000);
-    return () => { cancelled = true; clearInterval(timer); };
+    return () => {
+      cancelled = true;
+      clearInterval(timer);
+    };
   }, [api, deviceId, projectId]);
 
-  // --- thread sync loop ---
-  useEffect(() => {
-    const epoch = ++generation.current;
-    pendingMessage.current = null;
-    setSnapshot(null);
-    current.current = null;
-    setConnected(false);
-    setUncertain(false);
-    setDraft("");
-    setError(null);
-    if (!threadId || !deviceId) return;
-    let cancelled = false;
-    let retryTimer: ReturnType<typeof setTimeout> | undefined;
-    const valid = () => !cancelled && generation.current === epoch;
-    const run = async () => {
-      let state: ThreadSnapshot | null = null;
-      while (valid()) {
-        try {
-          if (!state) state = await api.threadSnapshot(deviceId, threadId);
-          if (!valid()) return;
-          publish(state);
-          setConnected(true);
-          const replay = await api.threadWait(deviceId, state.environment_id, threadId, state.sequence);
-          if (!valid()) return;
-          const base: ThreadSnapshot = current.current && current.current.thread.id === threadId && BigInt(current.current.sequence) >= BigInt(state.sequence) ? current.current : state;
-          const next: ThreadSnapshot = BigInt(base.sequence) > BigInt(replay.sequence) ? base : applyThreadReplay(base, replay);
-          state = next;
-          publish(next);
-          setError(null);
-        } catch (cause) {
-          if (!valid()) return;
-          setConnected(false);
-          const failure = normalizeError(cause);
-          if (failure.code === "resync_required") { state = null; continue; }
-          setError(failure.message);
-          if (cause instanceof UnsupportedThreadSchemaError) return;
-          await new Promise<void>((r) => { retryTimer = setTimeout(r, 1500); });
-          state = null;
-        }
-      }
-    };
-    void run();
-    return () => { cancelled = true; if (retryTimer) clearTimeout(retryTimer); };
-  }, [api, deviceId, threadId]);
-
-  // Auto-scroll to bottom.
-  useEffect(() => {
-    messagesEnd.current?.scrollIntoView({ behavior: "smooth" });
-  }, [snapshot?.messages.length]);
-
   // --- actions ---
-  const action = useCallback(async (op: () => Promise<unknown>) => {
-    if (busy) return;
-    setBusy(true);
-    setError(null);
-    try { await op(); } catch (e) { setError(normalizeError(e).message); } finally { setBusy(false); }
-  }, [busy]);
-
-  const send = useCallback(async () => {
-    if (!snapshot || !draft.trim() || busy || running || uncertainRun || uncertain || !connected) return;
-    const text = draft;
-    const epoch = generation.current;
-    const commandId = newId(), messageId = newId();
-    pendingMessage.current = messageId;
-    setBusy(true);
-    setError(null);
-    try {
-      await api.threadSend(deviceId, commandId, snapshot.thread.id, messageId, text, snapshot.thread.revision);
-      if (generation.current === epoch) { pendingMessage.current = null; setDraft(""); }
-    } catch (cause) {
-      if (generation.current !== epoch) return;
-      const failure = normalizeError(cause);
-      if (["outcome_unknown", "timeout", "network_error", "disconnected"].includes(failure.code)) {
-        setUncertain(true);
-      } else {
-        pendingMessage.current = null;
+  const action = useCallback(
+    async (op: () => Promise<unknown>) => {
+      if (busy) return;
+      setBusy(true);
+      setError(null);
+      try {
+        await op();
+      } catch (e) {
+        setError(normalizeError(e).message);
+      } finally {
+        setBusy(false);
       }
-      setError(failure.message);
-    } finally { setBusy(false); }
-  }, [api, deviceId, snapshot, draft, busy, running, uncertainRun, uncertain, connected]);
+    },
+    [busy],
+  );
 
   const doPair = useCallback(async () => {
-    if (pairBusy || !pairText.trim()) return;
+    if (pairBusy || !pairReady) return;
     setPairBusy(true);
     setPairError(null);
     try {
-      if (pairMode === "code") {
-        await api.pairByCode(pairText.trim());
-      } else {
-        await api.pair(pairText.trim());
-      }
+      const paired =
+        pairMode === "code"
+          ? await api.pairByCode(pairText.trim())
+          : await api.pair(pairText.trim());
       setPairText("");
       setPairing(false);
       const list = await api.listDevices();
       setDevices(list);
-      setDeviceId(list[list.length - 1]?.device_id ?? "");
+      setDeviceId(paired.device_id || list[list.length - 1]?.device_id || "");
+      setStage("devices");
     } catch (e) {
       setPairError(normalizeError(e).message);
-    } finally { setPairBusy(false); }
-  }, [api, pairText, pairBusy, pairMode]);
+    } finally {
+      setPairBusy(false);
+    }
+  }, [api, pairText, pairBusy, pairMode, pairReady]);
+
+  const confirmRemove = useCallback(async () => {
+    if (!removeTarget) return;
+    const targetId = removeTarget.device_id;
+    await action(async () => {
+      await api.removeDevice(targetId);
+      const list = await api.listDevices();
+      setDevices(list);
+      setRemoveTarget(null);
+      if (deviceId === targetId) {
+        setDeviceId(list[0]?.device_id ?? "");
+        setProjectId("");
+        setThreadId("");
+        setStage("devices");
+      }
+    });
+  }, [action, api, deviceId, removeTarget]);
+
+  const selectDevice = (id: string) => {
+    setDeviceId(id);
+    setStage("projects");
+  };
+
+  const selectProject = (id: string) => {
+    setProjectId(id);
+    setStage("threads");
+  };
+
+  const selectThread = (id: string) => {
+    openTab(id);
+  };
 
   // --- render ---
   return (
-    <div className="console-layout">
-      {/* Left panel: devices + projects */}
+    <div
+      className="console-layout"
+      data-stage={stage}
+      data-pairing={pairing ? "true" : "false"}
+    >
+      {/* Left panel: pairing / remote devices / projects */}
       <aside className="console-left">
-        <div className="section-head">
-          <h2>远程设备</h2>
-          <button className="text-button" onClick={() => { setPairing(true); setPairError(null); }}>+ 配对</button>
-        </div>
         {pairing && (
-          <div className="console-pair">
-            <div className="console-pair-tabs">
-              <button className={`view-tab ${pairMode === "code" ? "active" : ""}`} onClick={() => setPairMode("code")}>配对码</button>
-              <button className={`view-tab ${pairMode === "json" ? "active" : ""}`} onClick={() => setPairMode("json")}>JSON</button>
-            </div>
-            {pairMode === "code" ? (
-              <input
-                className="console-pair-code-input"
-                placeholder="输入配对码，如 ABC-123"
-                value={pairText}
-                onChange={(e) => setPairText(e.target.value.toUpperCase())}
-                maxLength={7}
-                autoFocus
-                onKeyDown={(e) => { if (e.key === "Enter") void doPair(); }}
-              />
-            ) : (
-              <textarea
-                placeholder="粘贴邀请 JSON…"
-                value={pairText}
-                onChange={(e) => setPairText(e.target.value)}
-                rows={4}
-              />
-            )}
-            <div className="console-pair-actions">
-              <button className="button secondary" onClick={() => { setPairing(false); setPairText(""); setPairError(null); }} disabled={pairBusy}>取消</button>
-              <button className="button primary" onClick={() => void doPair()} disabled={pairBusy || !pairText.trim()}>
-                {pairBusy ? "配对中…" : "配对"}
+          <div className="console-pair-sheet">
+            <div className="console-subbar console-narrow-only">
+              <button
+                type="button"
+                className="icon-button"
+                aria-label="返回远程设备"
+                disabled={pairBusy}
+                onClick={closePairing}
+              >
+                <Icon name="arrow" size={14} />
               </button>
+              <div className="console-subbar-title">
+                <h2>配对远程设备</h2>
+              </div>
             </div>
-            {pairError && <p className="danger-text">{pairError}</p>}
+
+            <div className="console-pair-body">
+              <div
+                className="console-pair-tabs"
+                role="tablist"
+                aria-label="配对方式"
+              >
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={pairMode === "code"}
+                  className={`view-tab ${pairMode === "code" ? "active" : ""}`}
+                  onClick={() => switchPairMode("code")}
+                >
+                  配对码
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={pairMode === "json"}
+                  className={`view-tab ${pairMode === "json" ? "active" : ""}`}
+                  onClick={() => switchPairMode("json")}
+                >
+                  JSON
+                </button>
+              </div>
+
+              {pairMode === "code" ? (
+                <div className="console-pair-field">
+                  <label htmlFor="console-pair-code">输入 6 位配对码</label>
+                  <input
+                    id="console-pair-code"
+                    className="console-pair-code-input"
+                    placeholder="ABC-123"
+                    value={pairText}
+                    onChange={(e) => setPairText(formatPairCode(e.target.value))}
+                    maxLength={7}
+                    autoComplete="off"
+                    spellCheck={false}
+                    autoFocus
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter") void doPair();
+                    }}
+                  />
+                  <p className="subtle">
+                    在另一台 Mac 的「配对新设备」中生成配对码，2 分钟内有效。
+                  </p>
+                </div>
+              ) : (
+                <div className="console-pair-field">
+                  <label htmlFor="console-pair-json">粘贴邀请 JSON</label>
+                  <textarea
+                    id="console-pair-json"
+                    className="console-pair-textarea"
+                    placeholder="粘贴另一台 Mac 复制的邀请 JSON…"
+                    value={pairText}
+                    onChange={(e) => setPairText(e.target.value)}
+                    rows={4}
+                    autoFocus
+                  />
+                </div>
+              )}
+
+              {pairError && (
+                <div className="console-inline-error" role="alert">
+                  <Icon name="alert" size={14} />
+                  <span>{pairError}</span>
+                </div>
+              )}
+
+              <div className="console-pair-actions">
+                <button
+                  type="button"
+                  className="button secondary"
+                  onClick={closePairing}
+                  disabled={pairBusy}
+                >
+                  取消
+                </button>
+                <button
+                  type="button"
+                  className="button primary"
+                  onClick={() => void doPair()}
+                  disabled={pairBusy || !pairReady}
+                >
+                  {pairBusy ? "配对中…" : "配对"}
+                </button>
+              </div>
+            </div>
           </div>
         )}
-        <div className="console-device-list">
-          {devices.map((d) => (
-            <button
-              key={d.device_id}
-              className={`console-device-row ${deviceId === d.device_id ? "active" : ""}`}
-              onClick={() => setDeviceId(d.device_id)}
-            >
-              <span className={`status-dot ${d.state === "connected" ? "online" : d.state === "connecting" ? "connecting" : "offline"}`} />
-              <div className="console-device-info">
-                <span className="name">{d.name}</span>
-                <small>
-                  {d.state === "connected" ? (d.path_kind === "direct" ? "直连" : d.path_kind === "relay" ? "中继" : "在线") : d.state === "connecting" ? "连接中" : "离线"}
-                </small>
+
+        {/* Devices section */}
+        <div className="console-devices-section">
+          {devices.length ? (
+            <>
+              <div className="section-head">
+                <h2>远程设备</h2>
+                <button
+                  type="button"
+                  className="text-button"
+                  onClick={openPairing}
+                >
+                  + 配对
+                </button>
               </div>
-              <button
-                className="icon-button revoke-button"
-                aria-label={`移除 ${d.name}`}
-                onClick={(e) => { e.stopPropagation(); void action(() => api.removeDevice(d.device_id)); }}
-              >
-                <Icon name="close" size={11} />
-              </button>
-            </button>
-          ))}
-          {!devices.length && !pairing && (
-            <p className="subtle">配对远程 Mac，从这里控制其上的 Agent。</p>
+              <div className="console-list-group">
+                {devices.map((d) => (
+                  <div
+                    key={d.device_id}
+                    className={`console-device-item ${deviceId === d.device_id ? "active" : ""}`}
+                  >
+                    <button
+                      type="button"
+                      className="console-device-select"
+                      onClick={() => selectDevice(d.device_id)}
+                    >
+                      <span className="device-icon console-row-icon">
+                        <Icon name="laptop" size={15} />
+                      </span>
+                      <div className="console-device-info">
+                        <span className="name" title={d.name}>
+                          {d.name}
+                        </span>
+                        <small className="console-device-meta">
+                          <span
+                            className={`status-dot ${deviceStatusTone(d.state)}`}
+                          />
+                          {deviceStatusLabel(d)}
+                        </small>
+                      </div>
+                    </button>
+                    <button
+                      type="button"
+                      className="icon-button revoke-button"
+                      aria-label={`移除 ${d.name}`}
+                      onClick={() => setRemoveTarget(d)}
+                    >
+                      <Icon name="close" size={12} />
+                    </button>
+                    <span
+                      className="console-chevron console-narrow-only"
+                      aria-hidden="true"
+                    >
+                      <Icon name="chevron" size={13} />
+                    </span>
+                  </div>
+                ))}
+              </div>
+            </>
+          ) : (
+            !pairing && (
+              <div className="console-center-empty">
+                <EmptyState
+                  title="尚未配对远程设备"
+                  description="连接另一台 Mac，从这里查看项目并操控其上的 Agent。"
+                  icon="laptop"
+                >
+                  <button
+                    type="button"
+                    className="button primary full"
+                    onClick={openPairing}
+                  >
+                    配对远程设备
+                  </button>
+                </EmptyState>
+              </div>
+            )
           )}
         </div>
 
+        {/* Projects section */}
         {deviceId && (
-          <>
-            <div className="section-head">
-              <h2>项目</h2>
-              <button className="text-button" onClick={() => setCreatingProject((v) => !v)}>添加</button>
-            </div>
-            {creatingProject && (
-              <form className="managed-form" onSubmit={(e) => {
-                e.preventDefault();
-                void action(async () => {
-                  const created = await api.createProject(deviceId, newId(), newProjectPath.trim(), newProjectName.trim());
-                  setProjects(await api.listProjects(deviceId));
-                  setProjectId(created.id);
-                  setCreatingProject(false);
-                  setNewProjectName("");
-                  setNewProjectPath("");
-                });
-              }}>
-                <label>名称<input value={newProjectName} onChange={(e) => setNewProjectName(e.target.value)} required maxLength={128} /></label>
-                <label>路径<input value={newProjectPath} onChange={(e) => setNewProjectPath(e.target.value)} placeholder="/Users/…/project" required /></label>
-                <button className="button primary" disabled={busy}>创建</button>
-              </form>
-            )}
-            {projects.map((p) => (
-              <button key={p.id} className={`managed-row ${projectId === p.id ? "active" : ""}`} onClick={() => setProjectId(p.id)}>
-                {p.name}
+          <div className="console-projects-section">
+            <div className="console-subbar console-narrow-only">
+              <button
+                type="button"
+                className="icon-button"
+                aria-label="返回远程设备"
+                onClick={() => setStage("devices")}
+              >
+                <Icon name="arrow" size={14} />
               </button>
-            ))}
-            {!projects.length && <p className="subtle">这台 Mac 上还没有共享项目。</p>}
-          </>
+              <div className="console-subbar-title">
+                <h2 title={device?.name}>{device?.name ?? "远程设备"}</h2>
+                {device && (
+                  <small className="console-device-meta">
+                    <span
+                      className={`status-dot ${deviceStatusTone(device.state)}`}
+                    />
+                    {deviceStatusLabel(device)}
+                  </small>
+                )}
+              </div>
+              <button
+                type="button"
+                className="text-button"
+                onClick={() => setCreatingProject((v) => !v)}
+              >
+                {creatingProject ? "取消" : "+ 添加"}
+              </button>
+            </div>
+
+            <div className="console-section-body">
+              <div className="section-head console-wide-only">
+                <h2>项目</h2>
+                <button
+                  type="button"
+                  className="text-button"
+                  onClick={() => setCreatingProject((v) => !v)}
+                >
+                  {creatingProject ? "取消" : "+ 添加"}
+                </button>
+              </div>
+
+              {creatingProject && (
+                <form
+                  className="console-inline-form"
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    void action(async () => {
+                      const created = await api.createProject(
+                        deviceId,
+                        newId(),
+                        newProjectPath.trim(),
+                        newProjectName.trim(),
+                      );
+                      setProjects(await api.listProjects(deviceId));
+                      setProjectId(created.id);
+                      setCreatingProject(false);
+                      setNewProjectName("");
+                      setNewProjectPath("");
+                      setStage("threads");
+                    });
+                  }}
+                >
+                  <div className="field">
+                    <label htmlFor="console-project-name">项目名称</label>
+                    <input
+                      id="console-project-name"
+                      value={newProjectName}
+                      onChange={(e) => setNewProjectName(e.target.value)}
+                      placeholder="例如：my-app"
+                      required
+                      maxLength={128}
+                    />
+                  </div>
+                  <div className="field">
+                    <label htmlFor="console-project-path">远程目录路径</label>
+                    <input
+                      id="console-project-path"
+                      value={newProjectPath}
+                      onChange={(e) => setNewProjectPath(e.target.value)}
+                      placeholder="/Users/…/project"
+                      required
+                    />
+                  </div>
+                  <div className="console-pair-actions">
+                    <button
+                      type="button"
+                      className="button secondary"
+                      onClick={() => setCreatingProject(false)}
+                      disabled={busy}
+                    >
+                      取消
+                    </button>
+                    <button
+                      type="submit"
+                      className="button primary"
+                      disabled={busy}
+                    >
+                      {busy ? "创建中…" : "创建"}
+                    </button>
+                  </div>
+                </form>
+              )}
+
+              {projects.length ? (
+                <div className="console-list-group">
+                  {projects.map((p) => (
+                    <button
+                      type="button"
+                      key={p.id}
+                      className={`console-nav-row ${projectId === p.id ? "active" : ""}`}
+                      onClick={() => selectProject(p.id)}
+                    >
+                      <span className="console-row-badge">
+                        <Icon name="folder" size={14} />
+                      </span>
+                      <div className="console-device-info">
+                        <span className="name" title={p.name}>
+                          {p.name}
+                        </span>
+                        <small title={p.canonical_root}>
+                          {p.canonical_root}
+                        </small>
+                      </div>
+                      <span
+                        className="console-chevron console-narrow-only"
+                        aria-hidden="true"
+                      >
+                        <Icon name="chevron" size={13} />
+                      </span>
+                    </button>
+                  ))}
+                </div>
+              ) : (
+                !creatingProject && (
+                  <div className="console-center-empty">
+                    <EmptyState
+                      title="暂无共享项目"
+                      description="在这台 Mac 上添加项目目录，开始与远程 Agent 协作。"
+                      icon="folder"
+                    >
+                      <button
+                        type="button"
+                        className="button primary full"
+                        onClick={() => setCreatingProject(true)}
+                      >
+                        添加项目
+                      </button>
+                    </EmptyState>
+                  </div>
+                )
+              )}
+            </div>
+          </div>
         )}
       </aside>
 
@@ -360,118 +761,275 @@ export function ConsoleView({ api = controllerBridge }: { api?: ControllerBridge
       <div className="console-middle">
         {projectId && deviceId ? (
           <>
-            <div className="section-head">
-              <h2>对话</h2>
+            <div className="console-subbar console-narrow-only">
+              <button
+                type="button"
+                className="icon-button"
+                aria-label="返回项目列表"
+                onClick={() => setStage("projects")}
+              >
+                <Icon name="arrow" size={14} />
+              </button>
+              <div className="console-subbar-title">
+                <h2 title={project?.name}>{project?.name ?? "项目"}</h2>
+                {device && <small>{device.name}</small>}
+              </div>
+              <button
+                type="button"
+                className="text-button"
+                onClick={() => setCreatingThread((v) => !v)}
+              >
+                {creatingThread ? "取消" : "+ 新建"}
+              </button>
             </div>
-            <form className="managed-form" onSubmit={(e) => {
-              e.preventDefault();
-              void action(async () => {
-                const created = await api.createThread(deviceId, newId(), projectId, newThreadProvider, newThreadTitle.trim() || "新对话");
-                setThreads(await api.listThreads(deviceId, projectId));
-                setThreadId(created.id);
-                setNewThreadTitle("");
-              });
-            }}>
-              <select value={newThreadProvider} onChange={(e) => setNewThreadProvider(e.target.value)}>
-                <option value="codex">Codex</option>
-                <option value="claude" disabled={!claudeSupported}>Claude{claudeSupported ? "" : "（需更新）"}</option>
-              </select>
-              <input value={newThreadTitle} onChange={(e) => setNewThreadTitle(e.target.value)} placeholder="对话标题" maxLength={128} />
-              <button className="button secondary" disabled={busy}>新建</button>
-            </form>
-            <div className="console-thread-list">
-              {threads.map((t) => (
+
+            <div className="console-section-body">
+              <div className="section-head console-wide-only">
+                <h2>对话</h2>
                 <button
-                  key={t.id}
-                  className={`managed-row ${threadId === t.id ? "active" : ""}`}
-                  onClick={() => setThreadId(t.id)}
+                  type="button"
+                  className="text-button"
+                  onClick={() => setCreatingThread((v) => !v)}
                 >
-                  <span>{t.title}</span>
-                  <small>{providerLabel(t.provider_id)} · {statusText(t.status)}</small>
+                  {creatingThread ? "取消" : "+ 新建"}
                 </button>
-              ))}
-              {!threads.length && <p className="subtle">选择的项目还没有对话。</p>}
+              </div>
+
+              {creatingThread && (
+                <form
+                  className="console-inline-form"
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    void action(async () => {
+                      const created = await api.createThread(
+                        deviceId,
+                        newId(),
+                        projectId,
+                        newThreadProvider,
+                        newThreadTitle.trim() || "新对话",
+                      );
+                      setThreads(await api.listThreads(deviceId, projectId));
+                      openTab(created.id, created.title);
+                      setNewThreadTitle("");
+                      setCreatingThread(false);
+                    });
+                  }}
+                >
+                  <div className="field">
+                    <label htmlFor="console-thread-provider">Agent</label>
+                    <select
+                      id="console-thread-provider"
+                      value={newThreadProvider}
+                      onChange={(e) => setNewThreadProvider(e.target.value)}
+                    >
+                      <option value="codex">Codex</option>
+                      <option value="claude" disabled={!claudeSupported}>
+                        Claude{claudeSupported ? "" : "（需更新）"}
+                      </option>
+                    </select>
+                  </div>
+                  <div className="field">
+                    <label htmlFor="console-thread-title">对话标题</label>
+                    <input
+                      id="console-thread-title"
+                      value={newThreadTitle}
+                      onChange={(e) => setNewThreadTitle(e.target.value)}
+                      placeholder="例如：排查构建失败"
+                      maxLength={128}
+                    />
+                  </div>
+                  <div className="console-pair-actions">
+                    <button
+                      type="button"
+                      className="button secondary"
+                      onClick={() => setCreatingThread(false)}
+                      disabled={busy}
+                    >
+                      取消
+                    </button>
+                    <button
+                      type="submit"
+                      className="button primary"
+                      disabled={busy}
+                    >
+                      {busy ? "创建中…" : "新建"}
+                    </button>
+                  </div>
+                </form>
+              )}
+
+              {threads.length ? (
+                <div className="console-thread-list console-list-group">
+                  {threads.map((t) => (
+                    <button
+                      type="button"
+                      key={t.id}
+                      className={`console-nav-row ${threadId === t.id ? "active" : ""}`}
+                      onClick={() => selectThread(t.id)}
+                    >
+                      <span className="console-row-badge">
+                        <Icon name="chat" size={14} />
+                      </span>
+                      <div className="console-device-info">
+                        <span className="name" title={t.title}>
+                          {t.title}
+                        </span>
+                        <small className="console-device-meta">
+                          {active(t.status) && (
+                            <span className="status-dot connecting" />
+                          )}
+                          {providerLabel(t.provider_id)} ·{" "}
+                          {statusText(t.status)}
+                        </small>
+                      </div>
+                      <span
+                        className="console-chevron console-narrow-only"
+                        aria-hidden="true"
+                      >
+                        <Icon name="chevron" size={13} />
+                      </span>
+                    </button>
+                  ))}
+                </div>
+              ) : (
+                !creatingThread && (
+                  <div className="console-center-empty">
+                    <EmptyState
+                      title="还没有对话"
+                      description="新建一个对话，向远程 Agent 发送任务指令。"
+                      icon="chat"
+                    >
+                      <button
+                        type="button"
+                        className="button primary full"
+                        onClick={() => setCreatingThread(true)}
+                      >
+                        新建对话
+                      </button>
+                    </EmptyState>
+                  </div>
+                )
+              )}
             </div>
           </>
         ) : (
           <div className="console-empty-middle">
-            <p className="subtle">{deviceId ? "选择一个项目" : "选择一台远程设备"}</p>
+            <p className="subtle">
+              {deviceId ? "选择一个项目" : "选择一台远程设备"}
+            </p>
           </div>
         )}
       </div>
 
-      {/* Right panel: chat / terminal */}
+      {/* Right panel: tab bar + chat panels */}
       <section className="console-right">
-        {snapshot ? (
+        {tabs.length > 0 ? (
           <>
-            <div className="console-chat-header">
-              <h2>{snapshot.thread.title}</h2>
-              <span className="subtle">{providerLabel(snapshot.thread.provider_id)} · {connected ? statusText(snapshot.thread.status) : "重新连接中"}</span>
-              {running && (
-                <button className="text-button" disabled={busy || !connected} onClick={() => void action(() => api.threadInterrupt(deviceId, newId(), snapshot.thread.id))}>
-                  停止执行
-                </button>
-              )}
-            </div>
-            <div className="console-messages" aria-live="polite">
-              {snapshot.has_older_messages && (
-                <button className="text-button" disabled={busy} onClick={() => void action(async () => {
-                  const page = await api.threadHistory(deviceId, snapshot.thread.id, snapshot.messages[0]?.id ?? null);
-                  if (current.current?.thread.id !== snapshot.thread.id) return;
-                  const next = current.current;
-                  const existing = new Set(next.messages.map((m) => m.id));
-                  publish({ ...next, messages: [...page.messages.filter((m) => !existing.has(m.id)), ...next.messages], has_older_messages: page.has_more });
-                })}>加载更早消息</button>
-              )}
-              {snapshot.messages.map((msg) => (
-                <article className={`managed-message ${msg.role}`} key={msg.id}>
-                  <small>
-                    {msg.content.type === "provider_switch"
-                      ? `${providerLabel(msg.content.from_provider_id ?? "")} → ${providerLabel(msg.content.to_provider_id ?? "")}`
-                      : msg.role === "user" ? "你" : msg.role === "tool" ? (msg.content.tool_name ?? "工具") : msg.role === "summary" ? "摘要" : (msg.content.provider_id ? providerLabel(msg.content.provider_id) : "助手")}
-                  </small>
-                  <div>{msg.content.text ?? ""}</div>
-                  {msg.content.failed === true && <small className="danger-text">执行失败</small>}
-                </article>
-              ))}
-              {snapshot.approvals?.filter((a) => a.state === "pending").map((approval) => (
-                <article className="managed-approval" key={approval.id}>
-                  <strong>需要批准 · {approval.kind}</strong>
-                  <p>{approval.target}</p>
-                  <pre>{approval.detail}</pre>
-                  <div className="managed-actions">
-                    <button className="button secondary" disabled={busy || !connected} onClick={() => void action(() => api.threadApproval(deviceId, newId(), snapshot.thread.id, approval.id, false))}>拒绝</button>
-                    <button className="button primary" disabled={busy || !connected} onClick={() => void action(() => api.threadApproval(deviceId, newId(), snapshot.thread.id, approval.id, true))}>批准</button>
-                  </div>
-                </article>
-              ))}
-              <div ref={messagesEnd} />
-            </div>
-            {uncertain && <p role="status" className="subtle">发送结果尚未确认，请等待同步。</p>}
-            <div className="console-composer">
-              <textarea
-                value={draft}
-                onChange={(e) => setDraft(e.target.value)}
-                placeholder={`给 ${providerLabel(snapshot.thread.provider_id)} 发消息…`}
-                maxLength={262144}
-                onKeyDown={(e) => { if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) { e.preventDefault(); void send(); } }}
-              />
-              <button className="button primary" disabled={busy || !draft.trim() || running || uncertainRun || uncertain || !connected} onClick={() => void send()}>
-                {busy ? "处理中…" : "发送"}
+            <div className="console-tab-bar">
+              <div className="console-tab-list" role="tablist">
+                {tabs.map((tab) => (
+                  <button
+                    key={tab.id}
+                    type="button"
+                    role="tab"
+                    aria-selected={tab.id === activeTabId}
+                    className={`console-tab ${tab.id === activeTabId ? "active" : ""}`}
+                    onClick={() => switchTab(tab.id)}
+                    title={tab.label}
+                  >
+                    {active(tab.status) && <span className="status-dot connecting" />}
+                    <span className="console-tab-label">{tab.label}</span>
+                    <button
+                      type="button"
+                      className="console-tab-close"
+                      aria-label={`关闭 ${tab.label}`}
+                      onClick={(e) => { e.stopPropagation(); closeTab(tab.id); }}
+                    >
+                      <Icon name="close" size={10} />
+                    </button>
+                  </button>
+                ))}
+              </div>
+              <button
+                type="button"
+                className="console-tab-add"
+                aria-label="新建对话标签"
+                onClick={() => setCreatingThread(true)}
+                title="新建对话"
+              >
+                +
               </button>
+            </div>
+            <div className="console-tab-panels">
+              {tabs.map((tab) => (
+                <div
+                  key={tab.id}
+                  role="tabpanel"
+                  className="console-tab-panel"
+                  hidden={tab.id !== activeTabId}
+                >
+                  {/* Only render active + adjacent tabs to save resources */}
+                  {(tab.id === activeTabId) && (
+                    <ConsoleChat
+                      api={api}
+                      deviceId={deviceId}
+                      threadId={tab.threadId}
+                      onTitle={(title) => setTabs((prev) => prev.map((t) => t.id === tab.id ? { ...t, label: title } : t))}
+                      onStatus={(status) => setTabs((prev) => prev.map((t) => t.id === tab.id ? { ...t, status } : t))}
+                    />
+                  )}
+                </div>
+              ))}
             </div>
           </>
         ) : (
           <div className="console-empty-right">
-            {threadId ? (
-              <div className="loading-state"><span className="spinner" /><p>正在同步对话…</p></div>
-            ) : (
-              <EmptyState title="选择或新建对话" description="从中栏选择一个对话，或新建一个开始与远程 Agent 交流。" icon="terminal" />
-            )}
+            <button
+              type="button"
+              className="icon-button console-narrow-only"
+              aria-label="返回对话列表"
+              onClick={() => setStage("threads")}
+            >
+              <Icon name="arrow" size={14} />
+            </button>
+            <EmptyState
+              title="选择或新建对话"
+              description="从左侧选择对话打开标签页，或点击「+ 新建」创建新对话。支持同时打开多个 Agent 标签页。"
+              icon="terminal"
+            />
           </div>
         )}
-        {error && <p className="danger-text console-error" role="alert">{error}</p>}
       </section>
+
+      {error && (
+        <div className="console-error-bar" role="alert">
+          <Icon name="alert" size={14} />
+          <span>{error}</span>
+          <button
+            type="button"
+            className="icon-button"
+            aria-label="关闭错误提示"
+            onClick={() => setError(null)}
+          >
+            <Icon name="close" size={12} />
+          </button>
+        </div>
+      )}
+
+      {removeTarget && (
+        <ConfirmDialog
+          title="移除远程设备"
+          confirm="移除"
+          busy={busy}
+          onCancel={() => setRemoveTarget(null)}
+          onConfirm={() => void confirmRemove()}
+        >
+          <p>
+            确定移除 <strong>{removeTarget.name}</strong>？
+          </p>
+          <p>移除后将断开连接，需要重新配对才能再次控制这台 Mac。</p>
+        </ConfirmDialog>
+      )}
     </div>
   );
 }
