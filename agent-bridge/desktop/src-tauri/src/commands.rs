@@ -258,3 +258,57 @@ pub async fn update_network_settings(
     let _ = app.emit("bridge-changed", ());
     Ok(next.descriptor())
 }
+
+// ---------------------------------------------------------------------------
+// Short-code pairing: publish the current invitation to the pair relay
+// ---------------------------------------------------------------------------
+
+const PAIR_RELAY_URL: &str = "https://arclink.classktv.com/pair-relay";
+
+#[derive(Serialize)]
+pub struct PairCode {
+    pub code: String,
+    pub expires_in: u64,
+}
+
+/// Upload the current pairing invitation to the relay and return a short code.
+/// The invitation must already be active (call `start_pairing` first).
+#[tauri::command]
+pub async fn publish_pair_code(app: AppHandle) -> Result<PairCode> {
+    let state = app.state::<AppState>();
+    let invitation = state.invitation.lock().await;
+    let session = invitation
+        .as_ref()
+        .ok_or_else(|| native_error("请先点击「配对新设备」生成邀请。"))?;
+
+    let payload = &session.qr_payload;
+
+    let client = reqwest::Client::new();
+    let response = client
+        .post(format!("{PAIR_RELAY_URL}/codes"))
+        .header("Content-Type", "application/json")
+        .body(payload.clone())
+        .send()
+        .await
+        .map_err(|e| native_error(&format!("无法连接配对中转服务：{e}")))?;
+
+    if !response.status().is_success() {
+        return Err(native_error(&format!(
+            "配对中转服务返回错误：{}",
+            response.status()
+        )));
+    }
+
+    let body: serde_json::Value = response
+        .json()
+        .await
+        .map_err(|e| native_error(&format!("无法解析中转服务响应：{e}")))?;
+
+    let code = body["code"]
+        .as_str()
+        .ok_or_else(|| native_error("中转服务未返回配对码。"))?
+        .to_string();
+    let expires_in = body["expires_in"].as_u64().unwrap_or(120);
+
+    Ok(PairCode { code, expires_in })
+}

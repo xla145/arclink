@@ -331,40 +331,104 @@ final class AppStore {
     var managedProjects: [String: [ManagedProject]] = [:]
     var managedThreads: [String: [String: [ManagedThread]]] = [:]
     var managedCatalogError: [String: String] = [:]
+    var managedCapabilities: [String: [String]] = [:]
+    private var managedEnvironmentIDs: [String: String] = [:]
+    private var managedCatalogLoads: [String: CatalogLoad] = [:]
+    private var managedCatalogRefreshAgain: [String: UUID] = [:]
     private var previousManagedThreadStatus: [String: String] = [:]
-    func refreshManagedCatalog(deviceID: String) async {
-        guard let bridge = bridge(for: deviceID) else { return }
+    private var managedCatalogStorage: ManagedCatalogStorage { ManagedCatalogStorage(directory: storage.directory) }
+
+    /// One operation per device, shared by Home, project detail and task creation.
+    /// The existing rows stay visible and each successful project is published immediately.
+    func refreshManagedCatalog(deviceID: String, force: Bool = false) async {
+        guard let device = devices.first(where: { $0.id == deviceID }), let endpoint = device.endpointID,
+              let runtime = runtimes[deviceID], runtime.state == .connected,
+              let transport = runtime.transport as? any ManagedCatalogTransport else { return }
+        let generation = runtime.generation
+        if let current = managedCatalogLoads[deviceID], current.generation == generation {
+            // A mutation/manual refresh may postdate this load's snapshot. Queue one
+            // additional pass; simultaneous forced callers share the same task.
+            if force { managedCatalogRefreshAgain[deviceID] = current.id }
+            _ = await current.task.value
+            return
+        }
+        managedCatalogLoads.removeValue(forKey: deviceID)?.task.cancel()
+        let id = UUID()
+        let task = Task { @MainActor [weak self, weak runtime] in
+            guard let self, let runtime else { return false }
+            // Retire ownership before completion becomes observable to a caller
+            // that needs a newer snapshot than this task produced.
+            defer {
+                if self.managedCatalogLoads[deviceID]?.id == id { self.managedCatalogLoads[deviceID] = nil }
+                if self.managedCatalogRefreshAgain[deviceID] == id { self.managedCatalogRefreshAgain[deviceID] = nil }
+            }
+            var result = false
+            repeat {
+                if self.managedCatalogRefreshAgain[deviceID] == id { self.managedCatalogRefreshAgain[deviceID] = nil }
+                result = await self.fetchManagedCatalog(deviceID: deviceID, endpoint: endpoint, runtime: runtime,
+                                                       generation: generation, transport: transport)
+            } while !Task.isCancelled && self.runtimes[deviceID] === runtime && runtime.generation == generation &&
+                self.managedCatalogRefreshAgain[deviceID] == id
+            return result
+        }
+        managedCatalogLoads[deviceID] = CatalogLoad(id: id, generation: generation, task: task)
+        _ = await task.value
+        if managedCatalogLoads[deviceID]?.id == id { managedCatalogLoads[deviceID] = nil }
+        if managedCatalogRefreshAgain[deviceID] == id { managedCatalogRefreshAgain[deviceID] = nil }
+    }
+
+    private func fetchManagedCatalog(deviceID: String, endpoint: String, runtime: DeviceRuntime,
+                                     generation: UUID, transport: any ManagedCatalogTransport) async -> Bool {
+        func isCurrent() -> Bool {
+            !Task.isCancelled && runtimes[deviceID] === runtime && runtime.generation == generation &&
+                devices.contains { $0.id == deviceID && $0.endpointID == endpoint }
+        }
         do {
-            let environment = try await bridge.describeEnvironment()
-            guard environment.capabilities.contains("managed_catalog_v1") else { return }
-            let projects = try await bridge.listManagedProjects()
-            var threads: [String: [ManagedThread]] = [:]
-            for project in projects { threads[project.id] = try await bridge.listManagedThreads(projectId: project.id) }
-            guard !Task.isCancelled, self.bridge(for: deviceID) === bridge else { return }
-            for list in threads.values {
-                for thread in list {
-                    let key = "\(deviceID)/\(thread.id)"
-                    let previous = previousManagedThreadStatus[key]
-                    previousManagedThreadStatus[key] = thread.status
-                    guard previous == "active" else { continue }
-                    if thread.status == "idle", (notifyDone || notifyOnMac) {
-                        LocalNotificationCenter.shared.post(
-                            id: "thread-done-\(thread.id)-\(thread.revision)",
-                            title: "任务已完成",
-                            body: "\(managedProvider(thread.providerId)) · \(thread.title)"
-                        )
-                    } else if thread.status == "attention", notifyFailed {
-                        LocalNotificationCenter.shared.post(
-                            id: "thread-attention-\(thread.id)-\(thread.revision)",
-                            title: "任务需要处理",
-                            body: "\(managedProvider(thread.providerId)) · \(thread.title)"
-                        )
+            let environment = try await transport.describeEnvironment()
+            guard isCurrent() else { return false }
+            managedCapabilities[deviceID] = environment.capabilities
+            guard environment.capabilities.contains("managed_catalog_v1") else { return false }
+            let projects = try await transport.listManagedProjects()
+            guard isCurrent() else { return false }
+            let projectIDs = Set(projects.map(\.id))
+            // A fresh environment must not inherit another database's catalog or statuses.
+            if managedEnvironmentIDs[deviceID] != environment.environmentId {
+                managedThreads[deviceID] = [:]
+                previousManagedThreadStatus = previousManagedThreadStatus.filter { !$0.key.hasPrefix(deviceID + "/") }
+            }
+            managedEnvironmentIDs[deviceID] = environment.environmentId
+            managedProjects[deviceID] = projects
+            managedThreads[deviceID] = (managedThreads[deviceID] ?? [:]).filter { projectIDs.contains($0.key) }
+            managedCatalogError[deviceID] = nil
+            var saved = saveManagedCatalog(deviceID: deviceID, endpoint: endpoint)
+            let successful = await withTaskGroup(of: (String, [ManagedThread]?).self) { group in
+                var next = projects.makeIterator()
+                func enqueue(_ project: ManagedProject) {
+                    group.addTask { @MainActor in
+                        do { return (project.id, try await transport.listManagedThreads(projectId: project.id)) }
+                        catch { return (project.id, nil) }
                     }
                 }
+                // The host allows eight concurrent streams. Leave room for history,
+                // health, live messages and mutations on the same connection.
+                for _ in 0..<2 { if let project = next.next() { enqueue(project) } }
+                var successful = true
+                while let (projectID, rows) = await group.next() {
+                    guard isCurrent() else { group.cancelAll(); return false }
+                    if let rows {
+                        self.publishManagedThreads(rows, projectID: projectID, deviceID: deviceID)
+                        saved = self.saveManagedCatalog(deviceID: deviceID, endpoint: endpoint) && saved
+                    } else {
+                        successful = false
+                        self.managedCatalogError[deviceID] = "部分项目同步失败，已保留上次内容。请重试。"
+                    }
+                    if let project = next.next() { enqueue(project) }
+                }
+                return successful
             }
-            managedProjects[deviceID] = projects
-            managedThreads[deviceID] = threads
-            managedCatalogError[deviceID] = nil
+            guard isCurrent() else { return false }
+            if successful && saved { managedCatalogError[deviceID] = nil }
+            guard successful else { return false }
             // One-time cleanup: remove legacy auto-imported projects that were never
             // explicitly created in ArcLink, keeping all managed projects.
             let migrationKey = "arclink.explicitProjectsOnlyV1.\(deviceID)"
@@ -379,8 +443,46 @@ final class AppStore {
                 }
                 UserDefaults.standard.set(true, forKey: migrationKey)
             }
+            return true
         } catch {
-            if self.bridge(for: deviceID) === bridge { managedCatalogError[deviceID] = "项目同步失败，保留上次内容。请重试。" }
+            if isCurrent() { managedCatalogError[deviceID] = "项目同步失败，保留上次内容。请重试。" }
+            return false
+        }
+    }
+
+    private func publishManagedThreads(_ rows: [ManagedThread], projectID: String, deviceID: String) {
+        // Only live observations participate in notification transitions; cache restore does not.
+        for thread in rows {
+            let key = "\(deviceID)/\(thread.id)"
+            let previous = previousManagedThreadStatus[key]
+            previousManagedThreadStatus[key] = thread.status
+            guard previous == "active" else { continue }
+            if thread.status == "idle", (notifyDone || notifyOnMac) {
+                LocalNotificationCenter.shared.post(
+                    id: "thread-done-\(thread.id)-\(thread.revision)",
+                    title: "任务已完成",
+                    body: "\(managedProvider(thread.providerId)) · \(thread.title)"
+                )
+            } else if thread.status == "attention", notifyFailed {
+                LocalNotificationCenter.shared.post(
+                    id: "thread-attention-\(thread.id)-\(thread.revision)",
+                    title: "任务需要处理",
+                    body: "\(managedProvider(thread.providerId)) · \(thread.title)"
+                )
+            }
+        }
+        managedThreads[deviceID, default: [:]][projectID] = rows
+    }
+
+    private func saveManagedCatalog(deviceID: String, endpoint: String) -> Bool {
+        do {
+            let cache = ManagedCatalogCache(endpointID: endpoint, environmentID: managedEnvironmentIDs[deviceID] ?? "",
+                                            projects: managedProjects[deviceID] ?? [], threads: managedThreads[deviceID] ?? [:])
+            try managedCatalogStorage.save(cache, deviceID: deviceID)
+            return true
+        } catch {
+            managedCatalogError[deviceID] = "无法保存离线列表，当前内容仍可在线查看。"
+            return false
         }
     }
 
@@ -468,6 +570,13 @@ final class AppStore {
         } catch {
             storageWritable = false
             storageError = "无法读取设备记录，原文件已保留。请先备份并检查数据后重试。"
+        }
+        for device in devices {
+            guard let endpoint = device.endpointID,
+                  let cache = managedCatalogStorage.load(deviceID: device.id, endpointID: endpoint) else { continue }
+            managedProjects[device.id] = cache.projectValues
+            managedThreads[device.id] = cache.threadValues
+            managedEnvironmentIDs[device.id] = cache.environmentID
         }
         if autoConnect { reconnectIfNeeded() }
     }
@@ -566,6 +675,17 @@ final class AppStore {
     func reconnectIfNeeded() {
         let enteredForeground = !foreground
         foreground = true
+        if enteredForeground {
+            // Online state deliberately survives backgrounding, so the Home task
+            // key may not change when a cancelled catalog needs to resume.
+            for device in devices {
+                let generation = runtimes[device.id]?.generation
+                Task { @MainActor [weak self] in
+                    guard let self, self.foreground, self.runtimes[device.id]?.generation == generation else { return }
+                    await self.refreshManagedCatalog(deviceID: device.id)
+                }
+            }
+        }
         resumeChats(resetBudget: enteredForeground)
         guard healthTask == nil else { return }
         healthTask = Task { @MainActor [weak self] in
@@ -593,6 +713,9 @@ final class AppStore {
         }
         for recovery in chatConnectionRecoveries.values { recovery.task.cancel() }
         chatConnectionRecoveries.removeAll()
+        for load in managedCatalogLoads.values { load.task.cancel() }
+        managedCatalogLoads.removeAll()
+        managedCatalogRefreshAgain.removeAll()
         healthTask?.cancel()
         healthTask = nil
         // Drop a refresh that is still in flight so its late result cannot
@@ -701,6 +824,12 @@ final class AppStore {
             selectedDeviceID = previousSelection
             return
         }
+        managedCatalogLoads.removeValue(forKey: id)?.task.cancel()
+        managedCatalogRefreshAgain[id] = nil
+        managedProjects[id] = nil; managedThreads[id] = nil; managedCatalogError[id] = nil
+        managedCapabilities[id] = nil; managedEnvironmentIDs[id] = nil
+        previousManagedThreadStatus = previousManagedThreadStatus.filter { !$0.key.hasPrefix(id + "/") }
+        try? managedCatalogStorage.remove(deviceID: id)
         removeUnusedCredentials(from: previousDevices)
         chatConnectionRecoveries.removeValue(forKey: id)?.task.cancel()
         for key in chats.keys.filter({ $0.deviceID == id }) {

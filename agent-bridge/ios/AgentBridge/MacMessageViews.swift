@@ -44,6 +44,53 @@ struct AgentThinkingIndicator: View {
     }
 }
 
+/// Subtle, quiet copy + forward action bar shown below assistant replies.
+struct MessageActionBar: View {
+    var text: String
+    @State private var copied = false
+
+    var body: some View {
+        HStack(spacing: 4) {
+            Button {
+                UIPasteboard.general.string = text
+                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                withAnimation(.easeInOut(duration: 0.15)) { copied = true }
+            } label: {
+                HStack(spacing: 3) {
+                    Image(systemName: copied ? "checkmark" : "doc.on.doc")
+                        .font(.system(size: 12.5, weight: .regular))
+                    if copied {
+                        Text("已复制")
+                            .font(.caption2)
+                    }
+                }
+                .foregroundStyle(copied ? ArcTheme.ink : ArcTheme.inkFaint)
+                .frame(minWidth: 24, minHeight: 28)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(copied ? "已复制" : "复制回复")
+
+            ShareLink(item: text) {
+                Image(systemName: "square.and.arrow.up")
+                    .font(.system(size: 12.5, weight: .regular))
+                    .foregroundStyle(ArcTheme.inkFaint)
+                    .frame(minWidth: 24, minHeight: 28)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("转发回复")
+        }
+        .padding(.top, 2)
+        .task(id: copied) {
+            guard copied else { return }
+            try? await Task.sleep(for: .seconds(1.8))
+            guard !Task.isCancelled else { return }
+            withAnimation(.easeInOut(duration: 0.15)) { copied = false }
+        }
+    }
+}
+
 struct MacMessageText: View {
     var text: String
 

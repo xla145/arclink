@@ -95,6 +95,7 @@ export const bridge = {
   snapshot: () => call<Snapshot>("get_snapshot"),
   refreshAgents: () => call<void>("refresh_agents"),
   startPairing: () => call<PairSession>("start_pairing"),
+  publishPairCode: () => call<{ code: string; expires_in: number }>("publish_pair_code"),
   cancelPairing: (sessionId: string | null) =>
     call<void>("cancel_pairing", { sessionId }),
   approvePairing: (requestId: string, permissions: string[]) =>

@@ -1,0 +1,2 @@
+{"file": ".trellis/spec/frontend/agent-bridge-ios.md", "reason": "verify cache isolation and lifecycle"}
+{"file": ".trellis/spec/backend/agent-bridge-private-relay.md", "reason": "verify protocol ordering and security"}

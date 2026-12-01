@@ -114,11 +114,14 @@ data exchange: HTTP `/ping` or WebSocket101 alone does not establish reachabilit
 
 The mobile client may buffer a CONTROL Open immediately after Hello only when
 the Open fits ABP v1's minimum accepted peer frame size (1024 bytes). It may
-also buffer the read-only `ListAgentProjects` request when that complete encoded
-frame fits the same minimum. Always validate the returned Hello and Open ACK
+also buffer an explicitly allowlisted read request when that complete encoded
+frame fits the same minimum: `ListAgentProjects`, `environment.describe`,
+`projects.list`, `threads.list`, `threads.get`, `threads.snapshot`,
+`threads.history`, `threads.replay`, and `threads.wait`.
+Always validate the returned Hello and Open ACK
 before accepting an RPC result. Incompatible Hello and unauthorized/error ACK
-remain errors even if a result follows them. All mutations, other RPC requests,
-oversized catalog requests, and non-Control stream opens keep their existing
+remain errors even if a result follows them. All mutations, unknown/other RPC requests,
+oversized read requests, and non-Control stream opens keep their existing
 post-negotiation/ACK ordering. Submit each request exactly once, with no pooling
 or automatic replay; host authorization remains authoritative.
 
@@ -126,4 +129,42 @@ Regression evidence must withhold all server replies until it receives the
 pipelined frames, so the old serial client demonstrably cannot pass. Verify
 exactly-once using stream EOF while the QUIC connection remains live; closing
 the connection first can hide a queued duplicate. Include minimum-size peers,
-incompatible Hello, denied Open, oversized fallback and mutation ordering.
+incompatible Hello, denied Open, oversized fallback, unknown methods and mutation ordering.
+Cover every allowlisted method with withholding-server fixtures. Do not classify
+reads by method prefixes: `threads.send`, creates, provider changes, approvals and
+interrupts must stay post-ACK. This optimization changes no wire schema or ABI.
+
+## Relay deployment and migration verification
+
+Pin the relay server release to the client-compatible version and verify its
+official archive SHA256 before extraction. Install executables with root ownership;
+do not preserve archive owners. Keep the shared access token in root-only server
+configuration and pass it via systemd credentials, never command arguments or logs.
+Ubuntu 22.04 systemd supports the `CREDENTIALS_DIRECTORY` environment variable;
+do not assume newer `%d` unit specifier support.
+
+Stage new relays on loopback before public activation. Require an explicit
+authenticated forced-relay data exchange and explicit rejection of missing/wrong
+credentials. Probe-only endpoints may disable IP transport; production endpoints
+must retain direct connectivity. An SSH-tunneled probe proves server forwarding
+and authentication, not public HTTPS reachability or cellular performance.
+
+Before migrating clients, validate public DNS, a trusted certificate with hostname
+verification enabled, and authenticated forwarding over the public HTTPS origin.
+Native TLS/ACME requires its configured challenge port to be publicly reachable.
+Keep the previous relay usable until validation passes; changing the origin may
+require endpoint-preserving QR re-import on existing mobile devices.
+
+For direct-IP HTTPS deployments, use a trusted certificate with an IP SAN;
+do not substitute a self-signed certificate or disable TLS verification. The
+deployed Certbot 5.4.0 standalone workflow uses `--ip-address` and the
+`shortlived` profile, requiring TCP 80 for HTTP-01 and an enabled persistent
+renewal timer. Keep certificate/account state isolated and private. The native
+relay loads manual full-chain/key files through systemd credentials. Its deploy
+hook must validate trust and the IP with `openssl verify -verify_ip`, remaining
+validity, and public/private key agreement before restart. Do not use the exit
+code of `openssl x509 -checkip` as the mismatch check: it can exit zero for a
+nonmatching IP. Failed issuance or validation must preserve the running service.
+Validate renewal with a staging dry-run without installing its untrusted chain;
+test production-certificate reload separately. A successful certificate reload
+currently restarts the relay and may briefly reconnect clients.

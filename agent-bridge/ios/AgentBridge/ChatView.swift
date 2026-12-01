@@ -619,6 +619,9 @@ struct ChatView: View {
                     }
                 }
                 ConversationSummaryView(summary: summary)
+                if !text.isEmpty {
+                    MessageActionBar(text: text)
+                }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             .contextMenu {

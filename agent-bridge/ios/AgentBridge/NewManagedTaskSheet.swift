@@ -750,7 +750,7 @@ struct NewManagedTaskSheet: View {
             _ = try await bridge.sendManagedThreadWithImages(commandId: intent.sendCommand, threadId: intent.threadID!, clientMessageId: intent.clientMessage, text: intent.text, expectedRevision: nil, images: intent.images ?? [])
             try PendingManagedTask.clear()
             pending = nil
-            await store.refreshManagedCatalog(deviceID: intent.deviceID)
+            await store.refreshManagedCatalog(deviceID: intent.deviceID, force: true)
             onStart(intent.deviceID, intent.threadID!)
             dismiss()
         } catch {

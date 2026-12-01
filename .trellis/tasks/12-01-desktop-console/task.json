@@ -1,0 +1,30 @@
+{
+  "id": "desktop-console",
+  "name": "desktop-console",
+  "title": "Desktop console master client",
+  "description": "Turn the existing ArcLink desktop app into a main client that controls agents on other paired Macs: a console window mirroring the iOS client experience (multi-device management, managed-thread chat, approvals, terminal) over iroh, with a Rust controller layer in src-tauri reusing crates/agent-bridge-client directly.",
+  "status": "planning",
+  "dev_type": null,
+  "scope": null,
+  "package": null,
+  "priority": "P2",
+  "creator": "xula",
+  "assignee": "xula",
+  "createdAt": "2026-12-01",
+  "completedAt": null,
+  "branch": null,
+  "base_branch": "main",
+  "worktree_path": null,
+  "commit": null,
+  "pr_url": null,
+  "subtasks": [],
+  "children": [
+    "12-01-desktop-console-rust",
+    "12-01-desktop-console-ui",
+    "12-01-desktop-console-parity"
+  ],
+  "parent": null,
+  "relatedFiles": [],
+  "notes": "",
+  "meta": {}
+}

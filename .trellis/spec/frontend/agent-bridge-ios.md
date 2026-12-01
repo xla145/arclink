@@ -538,4 +538,31 @@ Persist command ID, thread/device, target provider/model and expected revision b
 ### Legacy history in unified projects (2026-11-22)
 Legacy sessions and managed threads share project activity ordering, counts and conversation lists. Preserve source-specific routes and use distinct `legacy:<project>:<session>` / `managed:<thread>` presentation identities. Native catalog omission is not proof of deletion: retain cached projects, sessions and messages, mark imported sessions `sourceUnavailable`, and clear that flag on rediscovery. Decode older snapshots without the field as available; explicit user deletion remains separate.
 
+## Scenario: managed catalogs over high-latency relay (2026-12-01)
+
+### 1. Scope / Trigger
+AppStore managed projects/threads, Home and managed workspace refresh. Serial per-project reads followed by all-or-nothing publication leave an empty list on cellular relay paths.
+
+### 2. Signatures
+`refreshManagedCatalog(deviceID:force:)` owns the shared operation (`force` defaults to false). `ManagedCatalogTransport` exposes only `describeEnvironment`, `listManagedProjects` and `listManagedThreads(projectId:)` for deterministic tests. `ManagedCatalogStorage.load(deviceID:endpointID:)`, `save(_:deviceID:)` and `remove(deviceID:)` own the disposable cache.
+
+### 3. Contracts
+Restore managed display data during AppStore initialization, before connection waits. Cache version 1 stores endpoint/environment IDs, projects and per-project threads under `managed-catalog-v1/<hex-device-id>.json`, next to device storage; use atomic writes and a 32 MiB size bound. Cache no credentials or connection/capability state. Device records must still load when this separate cache is corrupt.
+
+Coalesce overlapping refreshes per device. Check runtime identity, generation, endpoint and cancellation before publishing or persisting async results. After authoritative projects arrive, retain cached rows only for those project IDs and issue at most two concurrent thread reads (the host permits eight streams; retain room for legacy reads, health, active wait and writes). Publish and persist each success immediately. Restore never seeds completion notifications; only live observations participate in transitions. A changed environment must not inherit thread/status data from its prior database. Remove only the removed device's cache after durable device removal succeeds.
+
+Home must refresh on connection becoming available as well as selection/appearance; foreground recovery must also refresh if the connection remained logically connected while backgrounding cancelled its old load. Launch managed and legacy refreshes independently so a slow legacy catalog cannot block managed rows. Consumers use AppStore's catalog rather than their own serial fetch loop.
+
+### 4. Validation & Error Matrix
+Corrupt/future/mismatched-endpoint cache → ignore without breaking device records. Successful empty projects/threads → authoritative empty data. Failed project → preserve that project's previous rows, publish other successes and show partial-sync error. Save failure → keep live rows and show offline-cache error. Device removal/background generation change → reject late writes. Explicit/post-mutation refresh must read after any older in-flight operation rather than accept a snapshot predating the mutation; coalesce duplicate queued refreshes.
+
+### 5. Good / Base / Bad Cases
+Good: cached rows appear on launch; a fast project's new rows appear while another is pending. Base: no cache starts empty and fills incrementally. Bad: one failed query erases every project's rows or a removed device is resurrected by a late result.
+
+### 6. Tests Required
+`ManagedCatalogTests`: restore/isolation/corruption, bounded concurrency and incremental publication with held responses, ordinary and forced coalescing, post-mutation freshness, partial failure, authoritative empty data, removal and generation fencing, foreground recovery and environment replacement. Run related device, legacy cache and unified-project regressions plus signed device compilation. Simulator timings are not cellular performance measurements.
+
+### 7. Wrong vs Correct
+Wrong: await every project serially and assign the complete catalog only at the end. Correct: shared bounded refresh publishes each validated successful project while preserving independent cached results.
+
 Imported native history stays read-only. An explicit continuation captures its device/path and bounded public user/final-answer context, then lets the user choose Agent/model and send a new managed task. Exclude tools, private reasoning and image payloads. Persist the exact context and command IDs with the pending task so uncertain retries cannot create duplicate conversations or change the payload. Regression coverage lives in ConversationCacheTests, UnifiedProjectsTests and ImportedHistoryContinuationTests.

@@ -1,0 +1,3 @@
+{"file": "agent-bridge/crates/agent-bridge-client/src/lib.rs", "reason": "Verify controller uses correct client API"}
+{"file": "agent-bridge/desktop/src-tauri/src/commands.rs", "reason": "Verify existing commands unaffected"}
+{"file": "agent-bridge/desktop/src-tauri/Cargo.toml", "reason": "Verify dependency added correctly"}

@@ -750,6 +750,9 @@ struct ManagedThreadView: View {
                     .font(.caption)
                     .foregroundStyle(ArcTheme.danger)
             }
+            if !text.isEmpty {
+                MessageActionBar(text: text)
+            }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .contentShape(Rectangle())
@@ -1300,8 +1303,8 @@ func managedStatus(_ value: String) -> String {
 struct ManagedWorkspaceView: View {
     @Environment(AppStore.self) private var store
     @Binding var path: NavigationPath
-    @State private var projects: [ManagedProject] = []
-    @State private var threads: [String: [ManagedThread]] = [:]
+    private var projects: [ManagedProject] { store.selectedDeviceID.flatMap { store.managedProjects[$0] } ?? [] }
+    private var threads: [String: [ManagedThread]] { store.selectedDeviceID.flatMap { store.managedThreads[$0] } ?? [:] }
     @State private var error: String?
     @State private var supported = false
     @State private var claudeSupported = false
@@ -1330,8 +1333,8 @@ struct ManagedWorkspaceView: View {
         }
         .navigationTitle("共享对话")
         .toolbar { ToolbarItem(placement: .primaryAction) { Button { addingProject = true } label: { Image(systemName: "folder.badge.plus") }.disabled(!supported || busy).accessibilityLabel("添加共享项目") } }
-        .task(id: store.selectedDeviceID) { await load() }
-        .refreshable { await load() }
+        .task(id: "\(store.selectedDeviceID ?? "")/\(store.online)") { await load() }
+        .refreshable { await load(force: true) }
         .sheet(isPresented: $addingProject) {
             NavigationStack {
                 Form {
@@ -1359,26 +1362,22 @@ struct ManagedWorkspaceView: View {
             }.interactiveDismissDisabled(busy)
         }
     }
-    private func load() async {
+    private func load(force: Bool = false) async {
         supported = false; claudeSupported = false
-        guard let bridge = store.macBridge, let device = store.selectedDeviceID else { error = "Mac 尚未连接"; return }
-        do {
-            let environment = try await bridge.describeEnvironment()
-            guard !Task.isCancelled, store.selectedDeviceID == device else { return }
-            supported = environment.capabilities.contains("managed_execution_v1")
-            claudeSupported = environment.capabilities.contains("managed_claude_v1")
-            guard supported else { error = "请更新 Mac 客户端以使用共享对话。原有对话仍可继续使用。"; return }
-            let rows = try await bridge.listManagedProjects()
-            var values: [String: [ManagedThread]] = [:]
-            for row in rows { values[row.id] = try await bridge.listManagedThreads(projectId: row.id) }
-            guard !Task.isCancelled, store.selectedDeviceID == device else { return }
-            projects = rows; threads = values; error = nil
-        } catch { if store.selectedDeviceID == device { self.error = error.localizedDescription } }
+        guard let device = store.selectedDeviceID else { error = "Mac 尚未连接"; return }
+        await store.refreshManagedCatalog(deviceID: device, force: force)
+        guard !Task.isCancelled, store.selectedDeviceID == device else { return }
+        let capabilities = store.managedCapabilities[device] ?? []
+        supported = store.isOnline(device) && capabilities.contains("managed_execution_v1")
+        claudeSupported = capabilities.contains("managed_claude_v1")
+        error = store.managedCatalogError[device]
+        if !store.isOnline(device) { error = "Mac 尚未连接，显示上次同步内容。" }
+        else if error == nil && !supported { error = "请更新 Mac 客户端以使用共享对话。原有对话仍可继续使用。" }
     }
     private func createProject() async {
         guard !busy, supported, let bridge = store.macBridge, let device = store.selectedDeviceID else { return }
         busy = true; defer { busy = false }
-        do { _ = try await bridge.createManagedProject(commandId: UUID().uuidString, path: projectPath, name: projectName.trimmingCharacters(in: .whitespacesAndNewlines)); guard store.selectedDeviceID == device else { return }; addingProject = false; projectName = ""; projectPath = ""; await load() }
+        do { _ = try await bridge.createManagedProject(commandId: UUID().uuidString, path: projectPath, name: projectName.trimmingCharacters(in: .whitespacesAndNewlines)); guard store.selectedDeviceID == device else { return }; addingProject = false; projectName = ""; projectPath = ""; await load(force: true) }
         catch { if store.selectedDeviceID == device { self.error = error.localizedDescription } }
     }
     private func createThread(_ project: ManagedProject) async {

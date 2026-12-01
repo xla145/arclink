@@ -1,0 +1,6 @@
+{"file": "agent-bridge/crates/agent-bridge-client/src/lib.rs", "reason": "Client crate public API: BridgeConnection, pairing, types — the core dependency for the controller layer"}
+{"file": "agent-bridge/crates/agent-bridge-client/src/connection.rs", "reason": "BridgeConnection methods: all RPC calls the controller commands will wrap"}
+{"file": "agent-bridge/desktop/src-tauri/src/lib.rs", "reason": "Tauri app setup: where to register controller commands and state"}
+{"file": "agent-bridge/desktop/src-tauri/src/commands.rs", "reason": "Existing Tauri commands: pattern to follow for controller_* commands"}
+{"file": "agent-bridge/desktop/src-tauri/src/runtime.rs", "reason": "Runtime init: where controller initialization hooks in"}
+{"file": "agent-bridge/desktop/src-tauri/Cargo.toml", "reason": "Tauri crate dependencies: add agent-bridge-client here"}

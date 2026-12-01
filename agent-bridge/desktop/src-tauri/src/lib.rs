@@ -1,4 +1,5 @@
 mod commands;
+mod controller;
 mod diagnostics;
 mod keep_awake;
 mod network_settings;
@@ -32,6 +33,7 @@ pub fn run() {
         .manage(keep_awake::KeepAwake::default())
         .manage(updater::UpdateState::default())
         .manage(AppState::default())
+        .manage(controller::io_relay::IoHandles::default())
         .invoke_handler(tauri::generate_handler![
             updater::get_update_status,
             updater::check_for_update,
@@ -58,11 +60,53 @@ pub fn run() {
             keep_awake::set_keep_awake,
             commands::retry_daemon,
             commands::hide_panel,
-            commands::request_exit
+            commands::request_exit,
+            commands::publish_pair_code,
+            // Controller commands (remote Mac control)
+            controller::commands::controller_list_devices,
+            controller::commands::controller_pair,
+            controller::commands::controller_remove_device,
+            controller::commands::controller_rename_device,
+            controller::commands::controller_connect,
+            controller::commands::controller_disconnect,
+            controller::commands::controller_system_info,
+            controller::commands::controller_list_agents,
+            controller::commands::controller_list_agent_projects,
+            controller::commands::controller_list_agent_models,
+            controller::commands::controller_list_directory,
+            controller::commands::controller_create_directory,
+            controller::commands::controller_list_git_branches,
+            controller::commands::controller_prepare_workspace,
+            controller::commands::controller_describe_environment,
+            controller::commands::controller_list_projects,
+            controller::commands::controller_create_project,
+            controller::commands::controller_list_threads,
+            controller::commands::controller_create_thread,
+            controller::commands::controller_thread_snapshot,
+            controller::commands::controller_thread_wait,
+            controller::commands::controller_thread_history,
+            controller::commands::controller_thread_send,
+            controller::commands::controller_thread_interrupt,
+            controller::commands::controller_thread_approval,
+            controller::commands::controller_thread_set_provider,
+            controller::commands::controller_thread_set_model,
+            controller::commands::controller_list_processes,
+            controller::commands::controller_start_process,
+            controller::commands::controller_stop_process,
+            controller::commands::controller_attach_io,
+            controller::commands::controller_write_stdin,
+            controller::commands::controller_detach_io,
+            controller::commands::controller_pair_by_code,
         ])
         .setup(|app| {
             runtime::protect_log_directory(app.handle())?;
             keep_awake::initialize(app.handle());
+            // Initialize controller state (needs app data dir).
+            let data_dir = app
+                .path()
+                .app_data_dir()
+                .expect("app data dir must be available");
+            app.manage(controller::ControllerState::new(data_dir));
             #[cfg(target_os = "macos")]
             app.set_activation_policy(tauri::ActivationPolicy::Accessory);
             tray::install(app.handle())?;
@@ -70,7 +114,11 @@ pub fn run() {
                 tray::show_panel(app.handle(), None);
             }
             let handle = app.handle().clone();
-            tauri::async_runtime::spawn(async move { initialize(handle).await });
+            tauri::async_runtime::spawn(async move {
+                initialize(handle.clone()).await;
+                // Start controller after daemon is up.
+                controller::initialize(handle).await;
+            });
             Ok(())
         })
         .on_window_event(|window, event| match event {

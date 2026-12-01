@@ -8,6 +8,7 @@ import { useUptime } from "./hooks/useUptime";
 import type { BridgeError, PairedDevice } from "./types";
 import { Icon } from "./components/Icons";
 import { AgentList } from "./components/AgentList";
+import { ConsoleView } from "./components/ConsoleView";
 import {
   ConfirmDialog,
   EmptyState,
@@ -28,7 +29,7 @@ export function App({
   initialPairing?: boolean;
   preview?: boolean;
 }) {
-  const [tab, setTab] = useState<"devices" | "agents" | "processes" | "shared">("devices");
+  const [tab, setTab] = useState<"devices" | "agents" | "processes" | "shared" | "console">("devices");
   const [settings, setSettings] = useState(false);
   const [logs, setLogs] = useState(false);
   const [pairing, setPairing] = useState(initialPairing);
@@ -201,7 +202,7 @@ export function App({
         {mainView && (
           <>
             <nav className="view-tabs" aria-label="面板视图">
-              {(["devices", "agents"] as const).map((value) => (
+              {(["devices", "agents", "console"] as const).map((value) => (
                 <button
                   key={value}
                   className={`view-tab ${tab === value ? "active" : ""}`}
@@ -210,7 +211,9 @@ export function App({
                 >
                   {value === "devices"
                     ? "设备"
-                    : "Agent"}
+                    : value === "console"
+                      ? "控制台"
+                      : "Agent"}
                 </button>
               ))}
             </nav>
@@ -452,6 +455,7 @@ export function App({
                 </section>
               )}
               {tab === "shared" && <section className="panel"><ManagedWorkspace api={api} devices={snapshot.devices} /></section>}
+              {tab === "console" && <section className="panel console-panel"><ConsoleView /></section>}
             </>
           )
         )}
