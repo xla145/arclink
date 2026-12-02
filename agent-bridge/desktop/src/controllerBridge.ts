@@ -6,8 +6,11 @@ import { listen } from "@tauri-apps/api/event";
 import type {
   ControllerDevice,
   ControllerDeviceEvent,
+  DeviceRelayUpdate,
   IoDataEvent,
   IoExitEvent,
+  RemoteDirectoryListing,
+  WorkspaceFocusPayload,
 } from "./controllerTypes";
 import type {
   ManagedProject,
@@ -48,6 +51,14 @@ async function call<T>(
       code: "desktop_required",
       message: "请在 ArcLink 桌面客户端中打开。",
     } satisfies BridgeError;
+  const readOnly = command.startsWith("controller_list_") || [
+    "controller_system_info", "controller_describe_environment", "controller_thread_snapshot",
+    "controller_thread_wait", "controller_thread_history",
+  ].includes(command);
+  // Native pairing may spend 40s connecting + 130s waiting for approval.
+  // A wait RPC also includes stream negotiation before its 30s server budget.
+  const timeout = command === "controller_pair" || command === "controller_pair_by_code"
+    ? 180_000 : command === "controller_thread_wait" ? 60_000 : 30_000;
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
     return await Promise.race([
@@ -56,10 +67,10 @@ async function call<T>(
         timer = setTimeout(
           () =>
             reject({
-              code: "timeout",
-              message: "操作超时，请重试。",
+              code: readOnly ? "timeout" : "outcome_unknown",
+              message: readOnly ? "读取远程状态超时，请等待重新同步。" : "操作超时，结果尚未确认。请先刷新状态，不要重复提交。",
             } satisfies BridgeError),
-          30_000,
+          timeout,
         );
       }),
     ]);
@@ -79,6 +90,11 @@ export const controllerBridge = {
     call<void>("controller_remove_device", { deviceId }),
   renameDevice: (deviceId: string, name: string) =>
     call<void>("controller_rename_device", { deviceId, name }),
+  updateDeviceRelay: (deviceId: string, update: DeviceRelayUpdate) =>
+    call<ControllerDevice>("controller_update_device_relay", {
+      deviceId,
+      update,
+    }),
   connect: (deviceId: string) =>
     call<void>("controller_connect", { deviceId }),
   disconnect: (deviceId: string) =>
@@ -96,9 +112,16 @@ export const controllerBridge = {
 
   // File system
   listDirectory: (deviceId: string, path: string) =>
-    call<unknown>("controller_list_directory", { deviceId, path }),
+    call<RemoteDirectoryListing>("controller_list_directory", {
+      deviceId,
+      path,
+    }),
   createDirectory: (deviceId: string, parent: string, name: string) =>
-    call<unknown>("controller_create_directory", { deviceId, parent, name }),
+    call<RemoteDirectoryListing>("controller_create_directory", {
+      deviceId,
+      parent,
+      name,
+    }),
   listGitBranches: (deviceId: string, path: string) =>
     call<unknown>("controller_list_git_branches", { deviceId, path }),
   prepareWorkspace: (
@@ -253,6 +276,33 @@ export const controllerBridge = {
   pairByCode: (code: string) =>
     call<ControllerDevice>("controller_pair_by_code", { code }),
 
+  // Standalone workspace main window
+  openWorkspace: (
+    deviceId?: string | null,
+    projectId?: string | null,
+    threadId?: string | null,
+  ) =>
+    call<void>("open_workspace", {
+      deviceId: deviceId ?? null,
+      projectId: projectId ?? null,
+      threadId: threadId ?? null,
+    }),
+
+  subscribeWorkspaceFocus: async (
+    onFocus: (payload: WorkspaceFocusPayload) => void,
+  ) => {
+    if (!isTauri()) return () => {};
+    try {
+      const unlisten = await listen<WorkspaceFocusPayload>(
+        "workspace-focus",
+        (event) => onFocus(event.payload),
+      );
+      return () => unlisten();
+    } catch {
+      return () => {};
+    }
+  },
+
   // Event subscriptions
   subscribe: async (
     onDeviceState: (event: ControllerDeviceEvent) => void,
@@ -267,9 +317,9 @@ export const controllerBridge = {
         ),
       );
       return () => cleanup.forEach((fn) => fn());
-    } catch {
+    } catch (cause) {
       cleanup.forEach((fn) => fn());
-      return () => {};
+      throw normalizeError(cause);
     }
   },
 

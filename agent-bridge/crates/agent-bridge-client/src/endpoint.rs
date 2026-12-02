@@ -90,6 +90,24 @@ impl RelayLease {
         self.active = false;
         self.owner.release_relay(&self.url).await;
     }
+    pub(crate) fn url(&self) -> &str {
+        &self.url
+    }
+}
+
+/// Public Rust handle for a shared relay registration on a `SharedEndpoint`.
+/// Not exported over UniFFI; used by the desktop controller to keep the local
+/// private relay authenticated for DNS-discovered peer switches.
+pub struct SharedRelayLease(pub(crate) RelayLease);
+
+impl SharedRelayLease {
+    pub fn url(&self) -> &str {
+        self.0.url()
+    }
+
+    pub async fn release(self) {
+        self.0.release().await;
+    }
 }
 impl Drop for RelayLease {
     fn drop(&mut self) {
@@ -208,6 +226,70 @@ mod tests {
         assert!(owner.relays.lock().await.is_empty());
         let replacement = owner.register_relay(&network("b")).await.unwrap().unwrap();
         replacement.release().await;
+        owner.get().await.unwrap().close().await;
+    }
+
+    #[tokio::test]
+    async fn shared_relay_lease_registers_and_releases_on_shared_endpoint() {
+        let dir = tempfile::tempdir().unwrap();
+        let key_path = dir.path().join("controller.key");
+        let key_path = key_path.to_str().unwrap();
+        let config = crate::PeerNetworkConfig {
+            relay_url: Some("https://127.0.0.1:9".into()),
+            relay_access_key: Some("shared-key".into()),
+            direct_addresses: vec![],
+        };
+        let lease = crate::register_shared_relay(key_path, config.clone())
+            .await
+            .unwrap()
+            .expect("lease should be created");
+        assert_eq!(lease.url(), "https://127.0.0.1:9/");
+
+        // Same origin + same key shares the registration cleanly.
+        let owner = SharedEndpoint::for_key(key_path);
+        let peer_lease = owner
+            .register_relay(&network("shared-key"))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            owner
+                .relays
+                .lock()
+                .await
+                .values()
+                .next()
+                .unwrap()
+                .references,
+            2
+        );
+
+        // Same origin + different key still reports relay_conflict.
+        let conflict = crate::register_shared_relay(
+            key_path,
+            crate::PeerNetworkConfig {
+                relay_url: Some("https://127.0.0.1:9".into()),
+                relay_access_key: Some("different-key".into()),
+                direct_addresses: vec![],
+            },
+        )
+        .await;
+        assert_eq!(conflict.err().unwrap().code(), "relay_conflict");
+
+        lease.release().await;
+        assert_eq!(
+            owner
+                .relays
+                .lock()
+                .await
+                .values()
+                .next()
+                .unwrap()
+                .references,
+            1
+        );
+        peer_lease.release().await;
+        assert!(owner.relays.lock().await.is_empty());
         owner.get().await.unwrap().close().await;
     }
     #[tokio::test]

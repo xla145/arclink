@@ -232,13 +232,52 @@ export function previewControllerBridge(state: string): ControllerBridge {
     pairByCode: unavailable,
     removeDevice: unavailable,
     renameDevice: unavailable,
+    updateDeviceRelay: unavailable,
     connect: unavailable,
     disconnect: unavailable,
     systemInfo: unavailable,
     listAgents: unavailable,
     listAgentProjects: unavailable,
     listAgentModels: unavailable,
-    listDirectory: unavailable,
+    listDirectory: async (_deviceId: string, path: string) => {
+      const normalized = path.trim() || "~";
+      if (normalized === "~" || normalized === "/Users/demo") {
+        return {
+          path: "/Users/demo",
+          parent: null,
+          entries: [
+            { name: "workspace", path: "/Users/demo/workspace", is_project: false },
+            { name: "Documents", path: "/Users/demo/Documents", is_project: false },
+          ],
+          truncated: false,
+        };
+      }
+      if (normalized === "/Users/demo/workspace" || normalized === "~/workspace") {
+        return {
+          path: "/Users/demo/workspace",
+          parent: "/Users/demo",
+          entries: [
+            {
+              name: "all-work",
+              path: "/Users/demo/workspace/all-work",
+              is_project: true,
+            },
+            {
+              name: "arclink-desktop",
+              path: "/Users/demo/workspace/arclink-desktop",
+              is_project: true,
+            },
+          ],
+          truncated: false,
+        };
+      }
+      return {
+        path: normalized,
+        parent: "/Users/demo/workspace",
+        entries: [],
+        truncated: false,
+      };
+    },
     createDirectory: unavailable,
     listGitBranches: unavailable,
     prepareWorkspace: unavailable,
@@ -285,5 +324,7 @@ export function previewControllerBridge(state: string): ControllerBridge {
     detachIo: unavailable,
     subscribe: async () => () => {},
     subscribeIo: async () => () => {},
+    openWorkspace: unavailable,
+    subscribeWorkspaceFocus: async () => () => {},
   };
 }

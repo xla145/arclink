@@ -243,6 +243,16 @@ pub fn hide_panel(app: AppHandle) -> Result<()> {
     Ok(())
 }
 #[tauri::command]
+pub fn open_workspace(
+    app: AppHandle,
+    device_id: Option<String>,
+    project_id: Option<String>,
+    thread_id: Option<String>,
+) -> Result<()> {
+    crate::tray::open_workspace_window(&app, device_id, project_id, thread_id)
+        .map_err(|_| native_error("无法打开工作台主窗口。"))
+}
+#[tauri::command]
 pub async fn request_exit(app: AppHandle, confirmed: bool) -> Result<()> {
     runtime::request_shutdown(app, confirmed).await
 }
@@ -279,8 +289,10 @@ pub async fn update_network_settings(
     .await
     .map_err(|_| native_error("无法保存中继配置。"))??;
     // iroh relay registration is infallible, with no endpoint/Agent restart.
-    server_ref.apply_network(&next.network()?).await;
+    let applied_network = next.network()?;
+    server_ref.apply_network(&applied_network).await;
     drop(server);
+    crate::controller::on_local_network_updated(&app, &applied_network).await;
     *state.invitation.lock().await = None;
     let _ = app.emit("bridge-changed", ());
     Ok(next.descriptor())

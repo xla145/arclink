@@ -10,6 +10,13 @@ export interface ControllerDevice {
   last_seen: string | null;
   state: "idle" | "connecting" | "connected" | "disconnected" | "failed";
   path_kind: "direct" | "relay" | "unknown" | null;
+  detail?: string | null;
+}
+
+export interface DeviceRelayUpdate {
+  relay_url: string | null;
+  relay_access_key: string | null;
+  use_local_relay?: boolean;
 }
 
 export interface ControllerDeviceEvent {
@@ -31,6 +38,25 @@ export interface IoDataEvent {
 export interface IoExitEvent {
   lease_id: string;
   code: number | null;
+}
+
+export interface RemoteDirectoryEntry {
+  name: string;
+  path: string;
+  is_project: boolean;
+}
+
+export interface RemoteDirectoryListing {
+  path: string;
+  parent: string | null;
+  entries: RemoteDirectoryEntry[];
+  truncated: boolean;
+}
+
+export interface WorkspaceFocusPayload {
+  device_id: string | null;
+  project_id: string | null;
+  thread_id: string | null;
 }
 
 // Re-export shared managed types from types.ts for convenience.

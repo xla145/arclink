@@ -8,6 +8,7 @@ pub use connection::{
     ManagedMessage, ManagedProject, ManagedRun, ManagedThread, ManagedThreadEvent,
     ManagedThreadHistory, ManagedThreadReplay, ManagedThreadSnapshot, ProcessInfo, SystemInfo,
 };
+pub use endpoint::SharedRelayLease;
 
 use iroh::{endpoint::Connection, EndpointId, SecretKey};
 use std::{path::Path, str::FromStr, time::Duration};
@@ -155,6 +156,24 @@ pub fn validate_peer_network(network: PeerNetworkConfig) -> Result<PeerNetworkCo
         relay_access_key: network.relay_access_key,
         direct_addresses: network.hints.direct_addresses,
     })
+}
+
+/// Register a shared relay credential on the endpoint identified by `key_path`.
+///
+/// The returned lease keeps the relay's auth token active in the endpoint's
+/// `RelayMap` so peers discovered on that relay (e.g. via iroh DNS after a
+/// remote host switches to the same private relay) can authenticate seamlessly.
+pub async fn register_shared_relay(
+    key_path: &str,
+    network: PeerNetworkConfig,
+) -> Result<Option<SharedRelayLease>, BridgeError> {
+    let network = network.validated()?;
+    let owner = endpoint::SharedEndpoint::for_key(key_path);
+    owner
+        .register_relay(&network)
+        .await
+        .map(|lease| lease.map(SharedRelayLease))
+        .map_err(|(code, message)| BridgeError::new(code, message))
 }
 #[uniffi::export(async_runtime = "tokio")]
 pub async fn pair_over_iroh_with_network(

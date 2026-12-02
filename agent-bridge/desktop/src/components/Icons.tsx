@@ -18,7 +18,11 @@ export function Icon({
     | "alert"
     | "refresh"
     | "terminal"
-    | "link";
+    | "link"
+    | "search"
+    | "sidebar"
+    | "plus"
+    | "external";
   size?: number;
   style?: CSSProperties;
 }) {
@@ -72,6 +76,25 @@ export function Icon({
     link: (
       <>
         <path d="m6 10 4-4M5 6l1-1a3 3 0 0 1 4.2 4.2l-1 1M7 6l-1 1a3 3 0 0 0 4.2 4.2l1-1" />
+      </>
+    ),
+    search: (
+      <>
+        <circle cx="7" cy="7" r="4.5" />
+        <path d="m10.5 10.5 3 3" />
+      </>
+    ),
+    sidebar: (
+      <>
+        <rect x="2" y="2.5" width="12" height="11" rx="2" />
+        <path d="M6 2.5v11" />
+      </>
+    ),
+    plus: <path d="M8 3.5v9M3.5 8h9" />,
+    external: (
+      <>
+        <path d="M9.5 2.5h4v4M13.5 2.5l-6 6" />
+        <path d="M12 9v3a1.5 1.5 0 0 1-1.5 1.5H4A1.5 1.5 0 0 1 2.5 12V5.5A1.5 1.5 0 0 1 4 4h3" />
       </>
     ),
   };

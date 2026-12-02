@@ -10,6 +10,7 @@ use std::path::PathBuf;
 /// One paired remote Mac.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RemoteDevice {
+    /// Stable remote identity, equal to endpoint_id (not the local pairing identity).
     pub device_id: String,
     pub endpoint_id: String,
     pub name: String,
@@ -48,8 +49,17 @@ impl DeviceRegistry {
             std::fs::read_to_string(&self.path).map_err(|e| format!("read failed: {e}"))?;
         self.devices =
             serde_json::from_str(&data).map_err(|e| format!("parse failed: {e}"))?;
+        // Older desktop builds used PairOutcome.device_id (the local client ID).
+        // Migrate metadata only: keep the stored Keychain reference and endpoint
+        // key/grants unchanged, so existing pairings do not need to be repeated.
         self.dirty = false;
-        Ok(())
+        for device in &mut self.devices {
+            if device.device_id != device.endpoint_id {
+                device.device_id = device.endpoint_id.clone();
+                self.dirty = true;
+            }
+        }
+        self.save()
     }
 
     /// Persist the current list to disk.
@@ -87,6 +97,54 @@ impl DeviceRegistry {
         self.devices.push(device);
         self.dirty = true;
         self.save()
+    }
+
+    /// Add a new device or refresh an existing device's connection metadata in place.
+    /// Returns the previous record when updating an existing device.
+    pub fn upsert(&mut self, mut device: RemoteDevice) -> Result<Option<RemoteDevice>, String> {
+        if let Some(existing) = self
+            .devices
+            .iter_mut()
+            .find(|d| d.device_id == device.device_id)
+        {
+            let previous = existing.clone();
+            device.paired_at = previous.paired_at.clone();
+            *existing = device;
+            self.dirty = true;
+            self.save()?;
+            return Ok(Some(previous));
+        }
+        self.devices.push(device);
+        self.dirty = true;
+        self.save()?;
+        Ok(None)
+    }
+
+    /// Update a saved device's relay URL and credential reference in place.
+    /// Returns `(updated, previous)` so the caller can clean up superseded credentials.
+    pub fn update_relay(
+        &mut self,
+        device_id: &str,
+        relay_url: Option<String>,
+        credential_ref: String,
+    ) -> Result<(RemoteDevice, RemoteDevice), String> {
+        let device = self
+            .devices
+            .iter_mut()
+            .find(|d| d.device_id == device_id)
+            .ok_or_else(|| format!("device {device_id} not found"))?;
+        let previous = device.clone();
+        device.relay_url = relay_url;
+        device.credential_ref = credential_ref;
+        let updated = device.clone();
+        self.dirty = true;
+        self.save()?;
+        Ok((updated, previous))
+    }
+
+    /// Whether any saved device still references the given Keychain account name.
+    pub fn credential_ref_in_use(&self, reference: &str) -> bool {
+        self.devices.iter().any(|d| d.credential_ref == reference)
     }
 
     /// Remove a device by id. Returns the removed device or None.
@@ -212,7 +270,7 @@ mod tests {
         // Add
         let device = RemoteDevice {
             device_id: "d1".into(),
-            endpoint_id: "ep1".into(),
+            endpoint_id: "d1".into(),
             name: "Mac-A".into(),
             relay_url: Some("https://relay.test/".into()),
             credential_ref: "controller:d1".into(),
@@ -226,7 +284,7 @@ mod tests {
         // Duplicate fails
         let dup = RemoteDevice {
             device_id: "d1".into(),
-            endpoint_id: "ep1".into(),
+            endpoint_id: "d1".into(),
             name: "Mac-A-dup".into(),
             relay_url: None,
             credential_ref: "controller:d1".into(),
@@ -256,6 +314,45 @@ mod tests {
     }
 
     #[test]
+    fn legacy_local_ids_migrate_without_changing_credentials_or_pairing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("devices.json");
+        let legacy = RemoteDevice {
+            device_id: "local-controller".into(),
+            endpoint_id: "remote-a".into(),
+            name: "Mac A".into(),
+            relay_url: None,
+            credential_ref: credential_ref("local-controller"),
+            direct_addresses: vec!["127.0.0.1:1234".into()],
+            paired_at: "2026-01-01T00:00:00Z".into(),
+            last_seen: None,
+        };
+        std::fs::write(&path, serde_json::to_vec(&vec![legacy]).unwrap()).unwrap();
+        let mut registry = DeviceRegistry::new(path.clone());
+        registry.load().unwrap();
+        assert!(registry.get("local-controller").is_none());
+        let first = registry.get("remote-a").unwrap().clone();
+        assert_eq!(first.credential_ref, credential_ref("local-controller"));
+        assert_eq!(first.direct_addresses, ["127.0.0.1:1234"]);
+        assert_eq!(first.paired_at, "2026-01-01T00:00:00Z");
+        // A second Mac paired by the SAME controller must have an independent key.
+        let mut second = first.clone();
+        second.device_id = "remote-b".into();
+        second.endpoint_id = "remote-b".into();
+        second.credential_ref = credential_ref("remote-b");
+        registry.add(second).unwrap();
+        let mut reloaded = DeviceRegistry::new(path);
+        reloaded.load().unwrap();
+        assert_eq!(reloaded.list().len(), 2);
+        assert_eq!(
+            reloaded.get("remote-a").unwrap().credential_ref,
+            first.credential_ref
+        );
+        reloaded.remove("remote-b").unwrap();
+        assert!(reloaded.get("remote-a").is_some());
+    }
+
+    #[test]
     fn credential_ref_format() {
         assert_eq!(credential_ref("abc123"), "controller:abc123");
     }
@@ -275,5 +372,85 @@ mod tests {
         std::fs::write(&path, "not json").unwrap();
         let mut reg = DeviceRegistry::new(path);
         assert!(reg.load().is_err());
+    }
+
+    #[test]
+    fn upsert_refreshes_existing_device_and_preserves_paired_at() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("devices.json");
+        let mut reg = DeviceRegistry::new(path.clone());
+        let initial = RemoteDevice {
+            device_id: "remote-1".into(),
+            endpoint_id: "remote-1".into(),
+            name: "Mac A".into(),
+            relay_url: Some("https://usw1-1.relay.n0.iroh.link./".into()),
+            credential_ref: "controller:legacy-local".into(),
+            direct_addresses: vec!["192.168.1.2:1234".into()],
+            paired_at: "2026-01-01T00:00:00Z".into(),
+            last_seen: None,
+        };
+        assert!(reg.upsert(initial).unwrap().is_none());
+
+        let refreshed = RemoteDevice {
+            device_id: "remote-1".into(),
+            endpoint_id: "remote-1".into(),
+            name: "Mac A".into(),
+            relay_url: Some("https://47.121.193.181/".into()),
+            credential_ref: credential_ref("remote-1"),
+            direct_addresses: vec!["192.168.1.2:5678".into()],
+            paired_at: "2026-12-02T00:00:00Z".into(),
+            last_seen: Some("2026-12-02T00:00:00Z".into()),
+        };
+        let previous = reg.upsert(refreshed).unwrap().expect("should return previous");
+        assert_eq!(previous.credential_ref, "controller:legacy-local");
+        assert!(!reg.credential_ref_in_use(&previous.credential_ref));
+        assert!(reg.credential_ref_in_use(&credential_ref("remote-1")));
+
+        let mut reloaded = DeviceRegistry::new(path);
+        reloaded.load().unwrap();
+        assert_eq!(reloaded.list().len(), 1);
+        let saved = reloaded.get("remote-1").unwrap();
+        assert_eq!(saved.paired_at, "2026-01-01T00:00:00Z");
+        assert_eq!(saved.relay_url.as_deref(), Some("https://47.121.193.181/"));
+        assert_eq!(saved.direct_addresses, ["192.168.1.2:5678"]);
+    }
+
+    #[test]
+    fn update_relay_persists_new_relay_and_returns_previous() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("devices.json");
+        let mut reg = DeviceRegistry::new(path.clone());
+        reg.add(RemoteDevice {
+            device_id: "remote-1".into(),
+            endpoint_id: "remote-1".into(),
+            name: "Mac A".into(),
+            relay_url: Some("https://usw1-1.relay.n0.iroh.link./".into()),
+            credential_ref: "controller:old".into(),
+            direct_addresses: vec![],
+            paired_at: "2026-01-01T00:00:00Z".into(),
+            last_seen: None,
+        })
+        .unwrap();
+
+        let (updated, previous) = reg
+            .update_relay(
+                "remote-1",
+                Some("https://47.121.193.181/".into()),
+                credential_ref("remote-1"),
+            )
+            .unwrap();
+        assert_eq!(
+            previous.relay_url.as_deref(),
+            Some("https://usw1-1.relay.n0.iroh.link./")
+        );
+        assert_eq!(updated.relay_url.as_deref(), Some("https://47.121.193.181/"));
+        assert_eq!(updated.credential_ref, credential_ref("remote-1"));
+
+        let mut reloaded = DeviceRegistry::new(path);
+        reloaded.load().unwrap();
+        assert_eq!(
+            reloaded.get("remote-1").unwrap().relay_url.as_deref(),
+            Some("https://47.121.193.181/")
+        );
     }
 }

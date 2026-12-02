@@ -60,6 +60,7 @@ pub fn run() {
             keep_awake::set_keep_awake,
             commands::retry_daemon,
             commands::hide_panel,
+            commands::open_workspace,
             commands::request_exit,
             commands::publish_pair_code,
             // Controller commands (remote Mac control)
@@ -67,6 +68,7 @@ pub fn run() {
             controller::commands::controller_pair,
             controller::commands::controller_remove_device,
             controller::commands::controller_rename_device,
+            controller::commands::controller_update_device_relay,
             controller::commands::controller_connect,
             controller::commands::controller_disconnect,
             controller::commands::controller_system_info,

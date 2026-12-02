@@ -1346,12 +1346,36 @@ a {
   height: 6px;
   box-shadow: none;
 }
+.console-device-item .relay-button,
 .console-device-item .revoke-button {
   opacity: 0.55;
 }
+.console-device-item:hover .relay-button,
+.console-device-item:focus-within .relay-button,
 .console-device-item:hover .revoke-button,
 .console-device-item:focus-within .revoke-button {
   opacity: 1;
+}
+.relay-dialog {
+  width: min(380px, calc(100vw - 24px));
+}
+.relay-dialog-form {
+  display: grid;
+  gap: 10px;
+}
+.relay-dialog-form h2 {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 600;
+}
+.relay-dialog-current {
+  margin: 0;
+  word-break: break-all;
+}
+.relay-dialog-error {
+  margin: 0;
+  font-size: 12px;
+  color: var(--danger);
 }
 .console-nav-row {
   width: 100%;
@@ -1492,6 +1516,78 @@ a {
 }
 .console-inline-form .button.secondary {
   background: var(--card);
+}
+.console-inline-form .input-row .button.secondary {
+  background: var(--card);
+}
+.console-field-hint {
+  margin-top: -2px;
+}
+.console-head-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+/* Remote folder picker */
+.console-picker {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
+}
+.console-picker-mkdir {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--border);
+  background: var(--elevated);
+  flex-shrink: 0;
+}
+.console-picker-body {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  scrollbar-width: thin;
+  padding: 10px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.console-picker-loading {
+  min-height: 160px;
+  flex: 1;
+}
+.console-picker-failed {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin-top: 8px;
+}
+.console-picker-alert {
+  margin-bottom: 2px;
+}
+.console-row-badge.project {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+.console-picker-parent .name {
+  color: var(--secondary);
+}
+.console-picker-tag {
+  margin-top: 0;
+  flex-shrink: 0;
+}
+.console-picker-empty {
+  padding: 10px 6px 4px;
+}
+.console-picker-footer {
+  padding: 10px 14px;
+  border-top: 1px solid var(--border);
+  background: var(--card);
+  flex-shrink: 0;
 }
 
 /* Thread list & chat */
@@ -1634,6 +1730,13 @@ a {
   }
   .console-chat-header {
     padding: 8px 14px;
+  }
+  .console-picker {
+    border: 1px solid var(--border);
+    border-radius: var(--radius-md);
+    background: var(--card);
+    max-height: 320px;
+    margin-bottom: 10px;
   }
 }
 
