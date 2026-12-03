@@ -79,6 +79,19 @@ pub struct EnvironmentDescriptor {
     pub capabilities: Vec<&'static str>,
 }
 
+const MANAGED_CAPABILITIES: &[&str] = &[
+    "managed_catalog_v1",
+    "thread_sync_reads_v1",
+    "managed_execution_v1",
+    "managed_claude_v1",
+    "managed_models_v1",
+    "managed_provider_switch_v1",
+    "managed_image_attachments_v1",
+    "thread_events_v1",
+    "history_pages_v1",
+    "approval_api_v1",
+];
+
 #[derive(Clone, Copy)]
 enum Principal<'a> {
     Local,
@@ -625,17 +638,7 @@ impl Daemon {
         Ok(EnvironmentDescriptor {
             environment_id: self.store.environment_id()?,
             service_instance: self.hub.instance.clone(),
-            capabilities: vec![
-                "managed_catalog_v1",
-                "thread_sync_reads_v1",
-                "managed_execution_v1",
-                "managed_claude_v1",
-                "managed_models_v1",
-                "managed_provider_switch_v1",
-                "thread_events_v1",
-                "history_pages_v1",
-                "approval_api_v1",
-            ],
+            capabilities: MANAGED_CAPABILITIES.to_vec(),
         })
     }
 
@@ -890,7 +893,7 @@ impl Daemon {
         let invalid = |_| BridgeError::new("invalid_params", "Invalid managed command parameters.");
         Ok(match method {
             "environment.describe" => {
-                serde_json::json!({"environment_id":self.store.environment_id()?,"service_instance":self.hub.instance,"capabilities":["managed_catalog_v1","thread_sync_reads_v1","managed_execution_v1","managed_claude_v1","managed_models_v1","managed_provider_switch_v1","thread_events_v1","history_pages_v1","approval_api_v1"]})
+                serde_json::json!({"environment_id":self.store.environment_id()?,"service_instance":self.hub.instance,"capabilities":MANAGED_CAPABILITIES})
             }
             "projects.list" => {
                 serde_json::to_value(self.local_managed_projects()?).map_err(storage_error)?
@@ -1214,6 +1217,7 @@ mod tests {
                 "managed_claude_v1",
                 "managed_models_v1",
                 "managed_provider_switch_v1",
+                "managed_image_attachments_v1",
                 "thread_events_v1",
                 "history_pages_v1",
                 "approval_api_v1"
@@ -1245,6 +1249,7 @@ while IFS= read -r line; do
    turn=$((${turn:-0} + 1))
    req=$((turn + 2))
    printf '%s\n' 'turn' >> turns.txt
+   printf '%s\n' "$line" >> sent-turns.jsonl
    if [ "$turn" -gt 1 ]; then printf '%s\n' '{"method":"item/agentMessage/delta","params":{"threadId":"native-thread","turnId":"native-turn-1","itemId":"late","delta":"MUST NOT APPEAR"}}'; fi
    printf '{"id":"arclink-%s","result":{"turn":{"id":"native-turn-%s"}}}\n' "$req" "$turn"
    sleep 0.05
@@ -1346,13 +1351,14 @@ done
             .unwrap();
         let thread = daemon.local_thread_command("threads.create", json!({"command_id":"thread","project_id":project_id,"provider_id":"codex","title":"Chat"})).await.unwrap();
         let thread_id = thread["id"].as_str().unwrap();
+        let jpeg = include_str!("../../../fixtures/managed-attachment-probe.jpg.b64").trim();
         let request = SendThread {
             command_id: "send".into(),
             thread_id: thread_id.into(),
             client_message_id: "user-message".into(),
-            text: "Hello".into(),
+            text: "[附件: notes.txt]\n```\nHello\n```".into(),
             expected_revision: None,
-            images: vec![],
+            images: vec![jpeg.into()],
         };
         let run = daemon
             .send_managed_thread("phone", request.clone())
@@ -1377,11 +1383,23 @@ done
         .await
         .unwrap();
         assert_eq!(snapshot.messages[0].role, "user");
+        assert_eq!(snapshot.messages[0].content["images"], json!([jpeg]));
         assert_eq!(snapshot.messages[1].content["text"], "hello");
         assert_eq!(
             std::fs::read_to_string(dir.path().join("turns.txt")).unwrap(),
             "turn\n"
         );
+        let started: serde_json::Value = serde_json::from_str(
+            std::fs::read_to_string(dir.path().join("sent-turns.jsonl"))
+                .unwrap()
+                .trim(),
+        )
+        .unwrap();
+        assert_eq!(
+            started["params"]["input"][1]["url"],
+            format!("data:image/jpeg;base64,{jpeg}")
+        );
+        assert_eq!(started["params"]["input"][0]["text"], request.text);
         assert_eq!(
             daemon
                 .store
@@ -1403,16 +1421,15 @@ done
             "conflict"
         );
         daemon
-            .send_managed_thread(
-                "tablet",
-                SendThread {
-                    command_id: "second".into(),
-                    thread_id: thread_id.into(),
-                    client_message_id: "second-message".into(),
-                    text: "Again".into(),
-                    expected_revision: None,
-                    images: vec![],
-                },
+            .local_thread_command(
+                "threads.send",
+                json!({
+                    "command_id": "second",
+                    "thread_id": thread_id,
+                    "client_message_id": "second-message",
+                    "text": "",
+                    "images": [jpeg],
+                }),
             )
             .await
             .unwrap();
@@ -1431,6 +1448,14 @@ done
             snapshot.messages.len(),
             4,
             "late old-turn events must not enter the new run"
+        );
+        assert_eq!(snapshot.messages[2].content["images"], json!([jpeg]));
+        let native_turns = std::fs::read_to_string(dir.path().join("sent-turns.jsonl")).unwrap();
+        let local_turn: serde_json::Value =
+            serde_json::from_str(native_turns.lines().nth(1).unwrap()).unwrap();
+        assert_eq!(
+            local_turn["params"]["input"],
+            json!([{"type": "image", "url": format!("data:image/jpeg;base64,{jpeg}")}])
         );
         assert!(!serde_json::to_string(&snapshot.messages)
             .unwrap()

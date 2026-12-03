@@ -137,3 +137,40 @@ cd agent-bridge/desktop && pnpm tauri dev
 - Phase 1 后：确认提取共享代码没有破坏现有 ManagedWorkspace
 - Phase 4.1 后：确认 useControllerThread 的同步逻辑与 ManagedWorkspace 一致
 - Phase 5 后：全链路验证（配对→对话→审批→终端）
+
+
+## Debugging checkpoint — paired console synchronization (2026-12-01)
+
+Confirmed by source and synthetic regressions, not remote-machine diagnostics:
+
+- `ConsoleChat.publish` depended on inline parent callbacks. Publishing the first
+  snapshot caused a parent render, restarted the sync effect, cleared the visible
+  snapshot/draft and opened another request. Keep subscription identity separate
+  from tab-label callbacks; retain tab-local state and pause inactive polling.
+- `PairOutcome.device_id` is the controller's own authorized identity, not the
+  remote Mac. Registry/pool/UI keys use the remote endpoint ID. Migrate legacy
+  metadata while preserving its saved credential reference and pairing identity.
+- The generic `stream closed` text originates from the client frame-header read.
+  It did not identify Hello/Open/RPC response stage or prove a relay-auth issue.
+  Add safe stage/method context without recording invitations, keys or messages.
+- Environment capabilities previously loaded only once and swallowed errors;
+  retry them with catalog refresh, distinguish operation errors, clear recovered
+  errors and preserve stale successful data. Native setup errors must propagate.
+- Native pairing can take 40s + 130s; the old 30s IPC budget could expire during
+  approval. Use a matching budget, allow wait negotiation overhead and label
+  mutation timeouts as unknown outcomes without automatic replay.
+
+Focused acceptance / regression checklist:
+
+- [x] First snapshot survives parent title/status updates with exactly one wait.
+- [x] Matching thread IDs on two Macs do not share request scope or drafts.
+- [x] Disconnect disables sends/approvals; reconnect resumes the durable cursor.
+- [x] Initial snapshot errors are visible instead of an unexplained spinner.
+- [x] Unknown sends reconcile by client message ID and are never blindly replayed.
+- [x] Catalog/capability retries clear recovered errors; late listeners clean up.
+- [x] Legacy registry migration preserves credential references across reloads.
+- [x] Synthetic streams identify Hello/Open/response closure; DTO JSON survives
+  client deserialization and Tauri serialization unchanged.
+- [ ] Rebuilt app verified on both actual Macs; capture redacted stage-specific
+  errors if still failing. No live pairing, remote mutations or credential access
+  were used to establish the source defects above.

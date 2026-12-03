@@ -213,6 +213,10 @@ async fn stop_owned_host(app: &AppHandle) -> Result<()> {
         ));
     }
     state.stopping.store(true, Ordering::SeqCst);
+    if let Some(terminals) = app.try_state::<crate::workspace_terminal::WorkspaceTerminals>() {
+        terminals.close_all();
+    }
+    let _ = app.run_on_main_thread(crate::voice_input::close_all);
     if let Err(error) = app
         .state::<crate::keep_awake::KeepAwake>()
         .0

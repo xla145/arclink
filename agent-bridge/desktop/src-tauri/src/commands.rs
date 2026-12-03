@@ -20,10 +20,334 @@ pub async fn managed_call(
     operation: String,
     request: Value,
 ) -> Result<Value> {
-    if window.label() != "main" {
-        return Err(native_error("请在主面板中操作共享对话。"));
+    let label = window.label();
+    if !(label == "main" || label == "workspace" || label.starts_with("workspace-")) {
+        return Err(native_error("请在主面板或工作台中操作本机对话。"));
+    }
+    if operation == "directories.list" {
+        let path = request
+            .get("path")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned);
+        let home = app
+            .path()
+            .home_dir()
+            .map_err(|_| native_error("无法定位本机个人目录。"))?;
+        let listing = tokio::task::spawn_blocking(move || {
+            agentd::directories::list_directory(path.as_deref(), &home)
+        })
+        .await
+        .map_err(|_| native_error("读取本机目录失败。"))?
+        .map_err(|err| match err {
+            agentd::directories::DirectoryError::Forbidden => agentd::BridgeError::new(
+                "forbidden",
+                "仅支持浏览本机个人目录（~）内的文件夹。",
+            ),
+            agentd::directories::DirectoryError::Unavailable => {
+                agentd::BridgeError::new("not_found", "该目录不存在或没有访问权限。")
+            }
+        })?;
+        return serde_json::to_value(listing)
+            .map_err(|_| native_error("序列化目录列表失败。"));
+    }
+    if operation == "directories.create" {
+        let parent = request
+            .get("parent")
+            .and_then(Value::as_str)
+            .ok_or_else(|| native_error("缺少父目录路径。"))?
+            .to_owned();
+        let name = request
+            .get("name")
+            .and_then(Value::as_str)
+            .ok_or_else(|| native_error("缺少文件夹名称。"))?
+            .to_owned();
+        let home = app
+            .path()
+            .home_dir()
+            .map_err(|_| native_error("无法定位本机个人目录。"))?;
+        let listing = tokio::task::spawn_blocking(move || {
+            agentd::directories::create_directory(&parent, &name, &home)
+        })
+        .await
+        .map_err(|_| native_error("创建本机目录失败。"))?
+        .map_err(|err| match err {
+            agentd::directories::DirectoryError::Forbidden => {
+                agentd::BridgeError::new("forbidden", "文件夹名称或位置不允许。")
+            }
+            agentd::directories::DirectoryError::Unavailable => agentd::BridgeError::new(
+                "directory_unavailable",
+                "无法创建文件夹：名称可能已存在，或没有写入权限。",
+            ),
+        })?;
+        return serde_json::to_value(listing)
+            .map_err(|_| native_error("序列化目录列表失败。"));
+    }
+    if operation == "git.branches" {
+        let path = request
+            .get("path")
+            .and_then(Value::as_str)
+            .ok_or_else(|| native_error("缺少仓库路径。"))?
+            .to_owned();
+        let home = app
+            .path()
+            .home_dir()
+            .map_err(|_| native_error("无法定位本机个人目录。"))?;
+        let info = tokio::task::spawn_blocking(move || {
+            agentd::git_workspace::list_git_branches(&path, &home)
+        })
+        .await
+        .map_err(|_| native_error("读取 Git 分支失败。"))?
+        .map_err(|err| match err {
+            agentd::git_workspace::GitWorkspaceError::Forbidden => {
+                agentd::BridgeError::new("forbidden", "仅支持检查本机个人目录（~）内的仓库。")
+            }
+            agentd::git_workspace::GitWorkspaceError::Unavailable(msg) => {
+                agentd::BridgeError::new("not_found", &msg)
+            }
+            agentd::git_workspace::GitWorkspaceError::GitFailed(msg) => {
+                agentd::BridgeError::new("git_error", &msg)
+            }
+        })?;
+        return serde_json::to_value(info).map_err(|_| native_error("序列化 Git 信息失败。"));
+    }
+    if operation == "git.status" {
+        let path = request
+            .get("path")
+            .and_then(Value::as_str)
+            .ok_or_else(|| native_error("缺少仓库路径。"))?
+            .to_owned();
+        let home = app
+            .path()
+            .home_dir()
+            .map_err(|_| native_error("无法定位本机个人目录。"))?;
+        let info = tokio::task::spawn_blocking(move || {
+            agentd::git_workspace::git_status(&path, &home)
+        })
+        .await
+        .map_err(|_| native_error("读取 Git 状态失败。"))?
+        .map_err(map_git_error)?;
+        return serde_json::to_value(info).map_err(|_| native_error("序列化 Git 状态失败。"));
+    }
+    if operation == "git.diff" {
+        let path = request
+            .get("path")
+            .and_then(Value::as_str)
+            .ok_or_else(|| native_error("缺少仓库路径。"))?
+            .to_owned();
+        let file = request
+            .get("file")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned);
+        let home = app
+            .path()
+            .home_dir()
+            .map_err(|_| native_error("无法定位本机个人目录。"))?;
+        let out = tokio::task::spawn_blocking(move || {
+            agentd::git_workspace::git_diff(&path, file.as_deref(), &home)
+        })
+        .await
+        .map_err(|_| native_error("读取 Git Diff 失败。"))?
+        .map_err(map_git_error)?;
+        return serde_json::to_value(out).map_err(|_| native_error("序列化 Git Diff 失败。"));
+    }
+    if operation == "git.checkout" {
+        let path = request
+            .get("path")
+            .and_then(Value::as_str)
+            .ok_or_else(|| native_error("缺少仓库路径。"))?
+            .to_owned();
+        let branch = request
+            .get("branch")
+            .and_then(Value::as_str)
+            .ok_or_else(|| native_error("缺少分支名称。"))?
+            .to_owned();
+        let home = app
+            .path()
+            .home_dir()
+            .map_err(|_| native_error("无法定位本机个人目录。"))?;
+        let info = tokio::task::spawn_blocking(move || {
+            agentd::git_workspace::git_checkout(&path, &branch, &home)
+        })
+        .await
+        .map_err(|_| native_error("切换 Git 分支失败。"))?
+        .map_err(map_git_error)?;
+        return serde_json::to_value(info).map_err(|_| native_error("序列化 Git 信息失败。"));
+    }
+    if operation == "git.commit" {
+        let path = request
+            .get("path")
+            .and_then(Value::as_str)
+            .ok_or_else(|| native_error("缺少仓库路径。"))?
+            .to_owned();
+        let message = request
+            .get("message")
+            .and_then(Value::as_str)
+            .ok_or_else(|| native_error("缺少提交说明。"))?
+            .to_owned();
+        let push = request
+            .get("push")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let home = app
+            .path()
+            .home_dir()
+            .map_err(|_| native_error("无法定位本机个人目录。"))?;
+        let res = tokio::task::spawn_blocking(move || {
+            agentd::git_workspace::git_commit(&path, &message, push, &home)
+        })
+        .await
+        .map_err(|_| native_error("执行 Git 提交失败。"))?
+        .map_err(map_git_error)?;
+        return serde_json::to_value(res).map_err(|_| native_error("序列化提交结果失败。"));
+    }
+    if operation == "git.discard" {
+        let path = request
+            .get("path")
+            .and_then(Value::as_str)
+            .ok_or_else(|| native_error("缺少仓库路径。"))?
+            .to_owned();
+        let file = request
+            .get("file")
+            .and_then(Value::as_str)
+            .ok_or_else(|| native_error("缺少文件路径。"))?
+            .to_owned();
+        let home = app
+            .path()
+            .home_dir()
+            .map_err(|_| native_error("无法定位本机个人目录。"))?;
+        tokio::task::spawn_blocking(move || {
+            agentd::git_workspace::git_discard_file(&path, &file, &home)
+        })
+        .await
+        .map_err(|_| native_error("还原文件失败。"))?
+        .map_err(map_git_error)?;
+        return Ok(Value::Null);
+    }
+    if operation == "git.worktree" {
+        let path = request
+            .get("path")
+            .and_then(Value::as_str)
+            .ok_or_else(|| native_error("缺少仓库路径。"))?
+            .to_owned();
+        let branch = request
+            .get("branch")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned);
+        let home = app
+            .path()
+            .home_dir()
+            .map_err(|_| native_error("无法定位本机个人目录。"))?;
+        let prepared = tokio::task::spawn_blocking(move || {
+            agentd::git_workspace::prepare_git_workspace(&path, "worktree", branch.as_deref(), &home)
+        })
+        .await
+        .map_err(|_| native_error("创建 Worktree 失败。"))?
+        .map_err(map_git_error)?;
+        return serde_json::to_value(prepared)
+            .map_err(|_| native_error("序列化 Worktree 信息失败。"));
+    }
+    if operation == "shell.open_url" {
+        let url = request
+            .get("url")
+            .and_then(Value::as_str)
+            .ok_or_else(|| native_error("缺少链接地址。"))?
+            .trim()
+            .to_owned();
+        if !(url.starts_with("http://") || url.starts_with("https://")) {
+            return Err(native_error("仅支持打开 http:// 或 https:// 链接。"));
+        }
+        tokio::task::spawn_blocking(move || {
+            let status = std::process::Command::new("open")
+                .arg(&url)
+                .status()
+                .map_err(|e| native_error(&format!("无法打开浏览器：{e}")))?;
+            if !status.success() {
+                return Err(native_error("系统未能打开链接。"));
+            }
+            Ok::<_, agentd::BridgeError>(())
+        })
+        .await
+        .map_err(|_| native_error("打开外部链接失败。"))??;
+        return Ok(Value::Null);
+    }
+    if operation == "files.list" {
+        let path = request
+            .get("path")
+            .and_then(Value::as_str)
+            .ok_or_else(|| native_error("缺少项目路径。"))?
+            .to_owned();
+        let query = request
+            .get("query")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned);
+        let limit = request
+            .get("limit")
+            .and_then(Value::as_u64)
+            .unwrap_or(200) as usize;
+        let home = app
+            .path()
+            .home_dir()
+            .map_err(|_| native_error("无法定位本机个人目录。"))?;
+        let files = tokio::task::spawn_blocking(move || {
+            agentd::git_workspace::list_workspace_files(&path, query.as_deref(), limit, &home)
+        })
+        .await
+        .map_err(|_| native_error("读取文件列表失败。"))?
+        .map_err(map_git_error)?;
+        return serde_json::to_value(files).map_err(|_| native_error("序列化文件列表失败。"));
+    }
+    if operation == "files.read" {
+        let path = request
+            .get("path")
+            .and_then(Value::as_str)
+            .ok_or_else(|| native_error("缺少项目路径。"))?
+            .to_owned();
+        let rel_path = request
+            .get("file")
+            .and_then(Value::as_str)
+            .ok_or_else(|| native_error("缺少文件路径。"))?
+            .to_owned();
+        let home = app
+            .path()
+            .home_dir()
+            .map_err(|_| native_error("无法定位本机个人目录。"))?;
+        let content = tokio::task::spawn_blocking(move || {
+            agentd::git_workspace::read_workspace_file(&path, &rel_path, &home)
+        })
+        .await
+        .map_err(|_| native_error("读取文件内容失败。"))?
+        .map_err(map_git_error)?;
+        return serde_json::to_value(content).map_err(|_| native_error("序列化文件内容失败。"));
+    }
+    if operation == "shell.open_in_editor" {
+        let path = request
+            .get("path")
+            .and_then(Value::as_str)
+            .ok_or_else(|| native_error("缺少目录路径。"))?
+            .to_owned();
+        let editor = request
+            .get("editor")
+            .and_then(Value::as_str)
+            .unwrap_or("cursor")
+            .to_owned();
+        let home = app
+            .path()
+            .home_dir()
+            .map_err(|_| native_error("无法定位本机个人目录。"))?;
+        tokio::task::spawn_blocking(move || open_path_in_editor(&path, &editor, &home))
+            .await
+            .map_err(|_| native_error("打开外部应用失败。"))??;
+        return Ok(Value::Null);
     }
     let daemon = service(&app).await?;
+    if operation == "agents.models" {
+        let agent_id = request
+            .get("agent_id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| native_error("缺少 Agent ID。"))?;
+        let models = daemon.list_agent_models(agent_id).await;
+        return serde_json::to_value(models).map_err(|_| native_error("序列化模型列表失败。"));
+    }
     if operation == "projects.share" {
         let project = request
             .get("project_id")
@@ -210,8 +534,29 @@ pub async fn retry_daemon(app: AppHandle) -> Result<()> {
 pub fn hide_panel(app: AppHandle) -> Result<()> {
     if let Some(window) = app.get_webview_window("main") {
         window.hide().map_err(|_| native_error("无法隐藏面板。"))?;
+        let _ = app.run_on_main_thread(|| crate::voice_input::close_window("main"));
     }
     Ok(())
+}
+#[tauri::command]
+pub fn open_workspace(
+    app: AppHandle,
+    device_id: Option<String>,
+    project_id: Option<String>,
+    thread_id: Option<String>,
+) -> Result<()> {
+    crate::tray::open_workspace_window(&app, device_id, project_id, thread_id)
+        .map_err(|_| native_error("无法打开工作台主窗口。"))
+}
+#[tauri::command]
+pub fn open_new_workspace(
+    app: AppHandle,
+    device_id: Option<String>,
+    project_id: Option<String>,
+    thread_id: Option<String>,
+) -> Result<()> {
+    crate::tray::open_new_workspace_window(&app, device_id, project_id, thread_id)
+        .map_err(|_| native_error("无法创建新的工作台窗口。"))
 }
 #[tauri::command]
 pub async fn request_exit(app: AppHandle, confirmed: bool) -> Result<()> {
@@ -250,8 +595,10 @@ pub async fn update_network_settings(
     .await
     .map_err(|_| native_error("无法保存中继配置。"))??;
     // iroh relay registration is infallible, with no endpoint/Agent restart.
-    server_ref.apply_network(&next.network()?).await;
+    let applied_network = next.network()?;
+    server_ref.apply_network(&applied_network).await;
     drop(server);
+    crate::controller::on_local_network_updated(&app, &applied_network).await;
     *state.invitation.lock().await = None;
     let _ = app.emit("bridge-changed", ());
     Ok(next.descriptor())
@@ -314,4 +661,77 @@ pub async fn publish_pair_code(app: AppHandle) -> Result<PairCode> {
     let expires_in = body["expires_in"].as_u64().unwrap_or(120);
 
     Ok(PairCode { code, expires_in })
+}
+
+fn map_git_error(err: agentd::git_workspace::GitWorkspaceError) -> agentd::BridgeError {
+    match err {
+        agentd::git_workspace::GitWorkspaceError::Forbidden => {
+            agentd::BridgeError::new("forbidden", "仅支持访问本机个人目录（~）内的项目。")
+        }
+        agentd::git_workspace::GitWorkspaceError::Unavailable(msg) => {
+            agentd::BridgeError::new("not_found", &msg)
+        }
+        agentd::git_workspace::GitWorkspaceError::GitFailed(msg) => {
+            agentd::BridgeError::new("git_error", &msg)
+        }
+    }
+}
+
+fn resolve_home_dir(raw: &str, home: &std::path::Path) -> Result<std::path::PathBuf> {
+    let canonical_home = home
+        .canonicalize()
+        .map_err(|_| native_error("无法定位本机个人目录。"))?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(native_error("路径不能为空。"));
+    }
+    let candidate = if trimmed == "~" {
+        canonical_home.clone()
+    } else if let Some(rest) = trimmed.strip_prefix("~/") {
+        canonical_home.join(rest)
+    } else {
+        std::path::PathBuf::from(trimmed)
+    };
+    let dir = candidate
+        .canonicalize()
+        .map_err(|_| native_error("目录不存在或无权限访问。"))?;
+    if !dir.starts_with(&canonical_home) || !dir.is_dir() {
+        return Err(agentd::BridgeError::new(
+            "forbidden",
+            "仅支持操作本机个人目录（~）内的文件夹。",
+        ));
+    }
+    Ok(dir)
+}
+
+fn open_path_in_editor(path: &str, editor: &str, home: &std::path::Path) -> Result<()> {
+    let dir = resolve_home_dir(path, home)?;
+    let mut cmd = std::process::Command::new("open");
+    match editor {
+        "finder" => {
+            cmd.arg(&dir);
+        }
+        "cursor" => {
+            cmd.args(["-a", "Cursor"]).arg(&dir);
+        }
+        "vscode" => {
+            cmd.args(["-a", "Visual Studio Code"]).arg(&dir);
+        }
+        "terminal" => {
+            cmd.args(["-a", "Terminal"]).arg(&dir);
+        }
+        "iterm" => {
+            cmd.args(["-a", "iTerm"]).arg(&dir);
+        }
+        other => {
+            return Err(native_error(&format!("不支持的外部应用：{other}")));
+        }
+    }
+    let status = cmd
+        .status()
+        .map_err(|e| native_error(&format!("启动外部应用失败：{e}")))?;
+    if !status.success() {
+        return Err(native_error("未能打开指定应用，请确认已安装。"));
+    }
+    Ok(())
 }

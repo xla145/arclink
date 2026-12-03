@@ -7,7 +7,7 @@
 use crate::{endpoint::SharedEndpoint, read_frame, write_frame, CONNECT_TIMEOUT, HELLO_TIMEOUT};
 use abp_protocol::{Frame, Hello, IoFrame, RpcRequest, StreamOpen};
 use iroh::{
-    endpoint::{Connection, RecvStream, SendStream},
+    endpoint::{Connection, ConnectionError, RecvStream, SendStream},
     EndpointId,
 };
 use std::{
@@ -439,7 +439,17 @@ impl BridgeConnection {
     }
 
     pub fn state(&self) -> ConnectionState {
-        self.state.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        // QUIC can close independently of explicit connect/disconnect calls.
+        // Do not leave the registry/keepalive reporting a dead handle as online.
+        if state == ConnectionState::Connected {
+            if let Ok(connection) = self.connection.try_lock() {
+                if connection.as_ref().is_none_or(|c| c.close_reason().is_some()) {
+                    return ConnectionState::Disconnected;
+                }
+            }
+        }
+        state
     }
 
     /// Connects if idle/disconnected; a no-op (besides re-reporting state)
@@ -954,11 +964,14 @@ impl BridgeConnection {
     }
 
     async fn live_connection(&self) -> Result<Connection, BridgeError> {
-        self.connection
-            .lock()
-            .await
-            .clone()
-            .ok_or_else(|| BridgeError::new("disconnected", "Not connected to the Mac."))
+        let connection = self.connection.lock().await.clone()
+            .ok_or_else(|| BridgeError::new("disconnected", "Not connected to the Mac."))?;
+        if let Some(reason) = connection.close_reason() {
+            return Err(BridgeError::new("disconnected", format!(
+                "Connection to the Mac closed ({}).", connection_error_kind(&reason),
+            )));
+        }
+        Ok(connection)
     }
     async fn local_id(&self) -> String {
         self.endpoint
@@ -1024,7 +1037,10 @@ impl BridgeConnection {
                 "protocol_error",
                 "Unexpected reply from the Mac.",
             )),
-            Ok(Err(message)) => Err(BridgeError::new("protocol_error", message)),
+            Ok(Err(message)) => Err(BridgeError::new(
+                "protocol_error",
+                format!("Receiving {method} response failed: {message}"),
+            )),
             Err(_) => Err(BridgeError::new(
                 "timeout",
                 "The Mac did not respond in time.",
@@ -1125,6 +1141,21 @@ async fn open_stream(
     .await?;
     Ok((send, recv, max))
 }
+// Never expose arbitrary peer-provided close reason bytes, addresses, or TLS
+// diagnostics. These fixed categories retain useful transport failure evidence.
+fn connection_error_kind(error: &ConnectionError) -> &'static str {
+    match error {
+        ConnectionError::VersionMismatch => "version_mismatch",
+        ConnectionError::TransportError(_) => "transport_error",
+        ConnectionError::ConnectionClosed(_) => "peer_transport_closed",
+        ConnectionError::ApplicationClosed(_) => "peer_application_closed",
+        ConnectionError::Reset => "peer_reset",
+        ConnectionError::TimedOut => "idle_timeout",
+        ConnectionError::LocallyClosed => "locally_closed",
+        ConnectionError::CidsExhausted => "connection_ids_exhausted",
+    }
+}
+
 // Hello::negotiate rejects peers advertising less than 1024 bytes in ABP v1.
 const MIN_PEER_FRAME_BYTES: usize = 1024;
 
@@ -1134,10 +1165,15 @@ async fn open_stream_options(
     open: StreamOpen,
     early_request: Option<&Frame>,
 ) -> Result<(SendStream, RecvStream, usize, String), BridgeError> {
-    let (mut send, mut recv) = connection
-        .open_bi()
+    // Stream credit can be exhausted even while QUIC itself is alive. Include
+    // opening the stream in the handshake budget so a blocked Ping cannot stall
+    // the controller's recovery loop indefinitely. No request has been sent yet.
+    let (mut send, mut recv) = tokio::time::timeout(HELLO_TIMEOUT, connection.open_bi())
         .await
-        .map_err(|_| BridgeError::new("network_error", "Could not open a stream."))?;
+        .map_err(|_| BridgeError::new("timeout", "Opening a stream to the Mac timed out."))?
+        .map_err(|reason| BridgeError::new("network_error", format!(
+            "Could not open a stream ({}).", connection_error_kind(&reason),
+        )))?;
     let hello = Frame::Hello(Hello::new(my_id.to_string()));
     write_frame(&mut send, &hello, abp_protocol::MAX_FRAME_BYTES)
         .await
@@ -1170,7 +1206,9 @@ async fn open_stream_options(
                 "The Mac did not answer with Hello.",
             ))
         }
-        Ok(Err(message)) => return Err(BridgeError::new("protocol_error", message)),
+        Ok(Err(message)) => return Err(BridgeError::new(
+            "protocol_error", format!("Receiving stream Hello failed: {message}"),
+        )),
         Err(_) => {
             return Err(BridgeError::new(
                 "timeout",
@@ -1196,7 +1234,9 @@ async fn open_stream_options(
                 "Unexpected reply while opening the stream.",
             ))
         }
-        Ok(Err(message)) => return Err(BridgeError::new("protocol_error", message)),
+        Ok(Err(message)) => return Err(BridgeError::new(
+            "protocol_error", format!("Receiving stream Open acknowledgement failed: {message}"),
+        )),
         Err(_) => {
             return Err(BridgeError::new(
                 "timeout",
@@ -1216,6 +1256,10 @@ mod tests {
             "has_more":false, "events":[{"sequence":"9007199254740993", "aggregate_id":"m", "event_type":"message.updated", "schema_version":1, "payload":{"text":"hello"}}]
         })).unwrap();
         assert_eq!(replay.sequence, "9007199254740993");
+        // Tauri serializes these UniFFI DTOs back to the React wire contract.
+        let frontend_replay = serde_json::to_value(&replay).unwrap();
+        assert_eq!(frontend_replay["events"][0]["payload"]["text"], "hello");
+        assert!(frontend_replay["events"][0].get("payload_json").is_none());
         assert_eq!(
             serde_json::from_str::<serde_json::Value>(&replay.events[0].payload_json).unwrap()
                 ["text"],
@@ -1235,6 +1279,12 @@ mod tests {
         })).unwrap();
         assert!(snapshot.runs.is_empty());
         assert!(snapshot.approvals.is_empty());
+        let wire_message = serde_json::json!({
+            "id":"m", "thread_id":"t", "run_id":null, "client_message_id":null,
+            "role":"assistant", "revision":"1", "content":{"text":"hello", "provider_id":"codex"}
+        });
+        let dto: super::ManagedMessage = serde_json::from_value(wire_message.clone()).unwrap();
+        assert_eq!(serde_json::to_value(dto).unwrap(), wire_message);
     }
     #[tokio::test]
     async fn connect_deadline_includes_pre_dial_setup_and_publishes_failure() {
@@ -1483,6 +1533,49 @@ mod tests {
                 host.close().await;
             }).await.expect("pipelined read must not wait for an early reply");
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn closed_control_stream_errors_identify_the_failed_stage() {
+        for stage in ["Hello", "Open acknowledgement", "threads.snapshot response"] {
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                let host = Endpoint::builder(presets::Minimal)
+                    .alpns(vec![wire::ALPN.to_vec()]).bind().await.unwrap();
+                let directory = tempfile::tempdir().unwrap();
+                let client = BridgeConnection::with_network(
+                    directory.path().join("client.key").to_string_lossy().into_owned(),
+                    host.id().to_string(), crate::PeerNetworkConfig {
+                        relay_url: None, relay_access_key: None,
+                        direct_addresses: host.addr().ip_addrs().map(ToString::to_string).collect(),
+                    },
+                ).unwrap();
+                let listener = host.clone();
+                let server = tokio::spawn(async move {
+                    let conn = listener.accept().await.unwrap().await.unwrap();
+                    let (mut send, mut recv) = conn.accept_bi().await.unwrap();
+                    assert!(matches!(wire::read_frame(&mut recv, 1024).await.unwrap(), Frame::Hello(_)));
+                    assert!(matches!(wire::read_frame(&mut recv, 1024).await.unwrap(), Frame::Open(_)));
+                    assert!(matches!(wire::read_frame(&mut recv, 1024).await.unwrap(), Frame::Request(_)));
+                    if stage != "Hello" {
+                        wire::write_frame(&mut send, &Frame::Hello(Hello::new("fixture")), 1024).await.unwrap();
+                    }
+                    if stage == "threads.snapshot response" {
+                        wire::write_frame(&mut send, &Frame::Response(RpcResponse::default()), 1024).await.unwrap();
+                    }
+                    send.finish().unwrap();
+                    // Keep the connection alive: deliberately close only this stream.
+                    conn.closed().await;
+                });
+                assert_eq!(client.connect().await, ConnectionState::Connected);
+                let error = client.call("threads.snapshot", r#"{"thread_id":"t"}"#.into(), 1000).await.unwrap_err();
+                assert_eq!(error.code(), "protocol_error");
+                assert!(error.to_string().contains(stage), "{error}");
+                assert!(error.to_string().ends_with("stream closed"), "{error}");
+                client.disconnect().await;
+                server.await.unwrap();
+                host.close().await;
+            }).await.expect("closed fixture stream should fail promptly");
         }
     }
 
@@ -1931,6 +2024,55 @@ mod tests {
         mac_b.close().await;
         task_a.abort();
         task_b.abort();
+    }
+
+    #[tokio::test]
+    async fn remote_close_is_not_online_and_reconnect_replaces_the_handle() {
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            let host = Endpoint::builder(presets::Minimal)
+                .alpns(vec![wire::ALPN.to_vec()]).bind().await.unwrap();
+            let directory = tempfile::tempdir().unwrap();
+            let client = BridgeConnection::with_network(
+                directory.path().join("client.key").display().to_string(),
+                host.id().to_string(), crate::PeerNetworkConfig {
+                    relay_url: None, relay_access_key: None,
+                    direct_addresses: host.addr().ip_addrs().map(ToString::to_string).collect(),
+                },
+            ).unwrap();
+            let connecting = tokio::spawn({ let client = client.clone(); async move { client.connect().await } });
+            let remote = host.accept().await.unwrap().await.unwrap();
+            assert_eq!(connecting.await.unwrap(), ConnectionState::Connected);
+            let old = client.live_connection().await.unwrap();
+            remote.close(17u32.into(), b"fixture-private-close-reason");
+            old.closed().await;
+            assert_eq!(client.state(), ConnectionState::Disconnected,
+                "closed transport must not remain green/connected");
+            assert!(client.live_connection().await.is_err(), "closed handle must not be reused");
+            let error = open_stream_options(&old, "fixture", StreamOpen {
+                kind: wire::STREAM_CONTROL, ..Default::default()
+            }, None).await.unwrap_err();
+            assert!(error.to_string().contains("peer_application_closed"), "{error}");
+            assert!(!error.to_string().contains("fixture-private-close-reason"));
+            // Reconnect only replaces transport; it does not retry a command.
+            let reconnecting = tokio::spawn({ let client = client.clone(); async move { client.reconnect().await } });
+            let replacement = host.accept().await.unwrap().await.unwrap();
+            assert_eq!(reconnecting.await.unwrap(), ConnectionState::Connected);
+            assert_ne!(old.stable_id(), client.live_connection().await.unwrap().stable_id());
+            let ping = tokio::spawn({ let client = client.clone(); async move { client.ping().await } });
+            let (mut send, mut recv) = replacement.accept_bi().await.unwrap();
+            assert!(matches!(wire::read_frame(&mut recv, 1024).await.unwrap(), Frame::Hello(_)));
+            wire::write_frame(&mut send, &Frame::Hello(Hello::new("fixture")), 1024).await.unwrap();
+            assert!(matches!(wire::read_frame(&mut recv, 1024).await.unwrap(), Frame::Open(_)));
+            wire::write_frame(&mut send, &Frame::Response(RpcResponse::default()), 1024).await.unwrap();
+            let Frame::Request(request) = wire::read_frame(&mut recv, 1024).await.unwrap() else { panic!("ping") };
+            assert_eq!(request.method, "Ping");
+            wire::write_frame(&mut send, &Frame::Response(RpcResponse { rpc_id: request.rpc_id, body_json: "null".into(), ..Default::default() }), 1024).await.unwrap();
+            send.finish().unwrap();
+            ping.await.unwrap().unwrap();
+            assert_eq!(client.state(), ConnectionState::Connected);
+            client.disconnect().await;
+            host.close().await;
+        }).await.expect("local reconnect fixture must complete promptly");
     }
 
     #[tokio::test]

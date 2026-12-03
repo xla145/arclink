@@ -50,8 +50,24 @@ impl DeviceRegistry {
         })();
         match result {
             Ok(devices) => {
-                self.devices = devices;
                 self.load_failed = false;
+                // Older clients stored their own ID here. Migrate only the UI/pool
+                // ID, keeping the endpoint and Keychain references unchanged.
+                let mut devices: Vec<RemoteDevice> = devices;
+                if devices
+                    .iter()
+                    .any(|device| device.device_id != device.endpoint_id)
+                {
+                    for device in &mut devices {
+                        device.device_id.clone_from(&device.endpoint_id);
+                    }
+                    if let Err(error) = self.replace(devices) {
+                        self.load_failed = true;
+                        return Err(error);
+                    }
+                } else {
+                    self.devices = devices;
+                }
                 Ok(())
             }
             Err(error) => {
@@ -105,6 +121,36 @@ impl DeviceRegistry {
         let mut next = self.devices.clone();
         next.push(device);
         self.replace(next)
+    }
+
+    pub fn update_relay(
+        &mut self,
+        device_id: &str,
+        expected: &RemoteDevice,
+        relay_url: Option<String>,
+        credential_ref: String,
+    ) -> Result<RemoteDevice, String> {
+        let mut next = self.devices.clone();
+        let device = next
+            .iter_mut()
+            .find(|device| device.device_id == device_id)
+            .ok_or_else(|| "设备未找到。".to_string())?;
+        if device.relay_url != expected.relay_url
+            || device.credential_ref != expected.credential_ref
+        {
+            return Err("中继设置已改变，请刷新后重试。".into());
+        }
+        device.relay_url = relay_url;
+        device.credential_ref = credential_ref;
+        let updated = device.clone();
+        self.replace(next)?;
+        Ok(updated)
+    }
+
+    pub fn credential_ref_in_use(&self, reference: &str) -> bool {
+        self.devices
+            .iter()
+            .any(|device| device.credential_ref == reference)
     }
 
     pub fn remove(&mut self, device_id: &str) -> Result<Option<RemoteDevice>, String> {
@@ -253,15 +299,20 @@ mod tests {
         let mut reg2 = DeviceRegistry::new(path);
         reg2.load().unwrap();
         assert_eq!(reg2.list().len(), 1);
-        assert_eq!(reg2.get("d1").unwrap().name, "Mac-Renamed");
+        let migrated = reg2
+            .get("ep1")
+            .expect("legacy record uses remote endpoint as UI ID");
+        assert_eq!(migrated.name, "Mac-Renamed");
+        assert_eq!(migrated.credential_ref, "controller:d1");
+        assert_eq!(migrated.paired_at, "2026-01-01T00:00:00Z");
 
         // Remove
-        let removed = reg2.remove("d1").unwrap();
+        let removed = reg2.remove("ep1").unwrap();
         assert!(removed.is_some());
         assert!(reg2.list().is_empty());
 
         // Remove non-existent is None
-        assert!(reg2.remove("d1").unwrap().is_none());
+        assert!(reg2.remove("ep1").unwrap().is_none());
     }
 
     #[test]

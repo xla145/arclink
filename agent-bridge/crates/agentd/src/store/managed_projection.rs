@@ -112,7 +112,18 @@ impl Store {
             CodexEvent::ToolItem { item, .. } => Some((
                 &item.id,
                 "tool",
-                json!({"text":item.output.as_ref().or(item.input.as_ref()).cloned().unwrap_or_default(),"tool_name":item.kind,"completed":item.completed,"failed":item.failed}),
+                {
+                    let mut payload = json!({
+                        "text": item.output.as_ref().or(item.input.as_ref()).cloned().unwrap_or_default(),
+                        "tool_name": item.kind,
+                        "completed": item.completed,
+                        "failed": item.failed,
+                    });
+                    if let Some(input) = &item.input {
+                        payload["input"] = json!(input);
+                    }
+                    payload
+                },
                 false,
             )),
             _ => None,

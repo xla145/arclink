@@ -1,13 +1,22 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { isTauri } from "@tauri-apps/api/core";
 import { controllerBridge, type ControllerBridge } from "../controllerBridge";
+import { LOCAL_DEVICE_ID } from "../workspaceBridge";
 import type {
   ControllerDevice,
   ControllerDeviceEvent,
+  DeviceRelayUpdate,
 } from "../controllerTypes";
-import type { BridgeError, ManagedProject, ManagedThread } from "../types";
+import type {
+  BridgeError,
+  ManagedProject,
+  ManagedThread,
+} from "../types";
 import { Icon } from "./Icons";
 import { ConfirmDialog, EmptyState } from "./Common";
 import { ConsoleChat } from "./ConsoleChat";
+import { DeviceRelayDialog } from "./DeviceRelayDialog";
+import { RemoteFolderPicker } from "./RemoteFolderPicker";
 
 type ConsoleStage = "devices" | "projects" | "threads" | "chat";
 
@@ -94,20 +103,13 @@ export function ConsoleView({
   const [projectId, setProjectId] = useState("");
   const [threads, setThreads] = useState<ManagedThread[]>([]);
   const [threadId, setThreadId] = useState("");
-  // A tab keeps its owner even when the device/project browser changes.
-  const [tabs, setTabs] = useState<
-    Array<{
-      id: string;
-      deviceId: string;
-      projectId: string;
-      threadId: string;
-      label: string;
-      status: string;
-    }>
-  >([]);
+  // Multi-tab: each open tab is a { id, threadId, label, status }
+  const [tabs, setTabs] = useState<Array<{ id: string; deviceId: string; threadId: string; label: string; status: string }>>([]);
   const [activeTabId, setActiveTabId] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [catalogError, setCatalogError] = useState<string | null>(null);
+  const [threadListError, setThreadListError] = useState<string | null>(null);
   const [pairing, setPairing] = useState(initialPairing);
   const [pairMode, setPairMode] = useState<"code" | "json">("code");
   const [pairText, setPairText] = useState("");
@@ -116,7 +118,11 @@ export function ConsoleView({
   const [removeTarget, setRemoveTarget] = useState<ControllerDevice | null>(
     null,
   );
+  const [relayTarget, setRelayTarget] = useState<ControllerDevice | null>(null);
+  const [relayBusy, setRelayBusy] = useState(false);
+  const [relayError, setRelayError] = useState<string | null>(null);
   const [creatingProject, setCreatingProject] = useState(false);
+  const [browsingDir, setBrowsingDir] = useState(false);
   const [newProjectName, setNewProjectName] = useState("");
   const [newProjectPath, setNewProjectPath] = useState("");
   const [creatingThread, setCreatingThread] = useState(false);
@@ -124,99 +130,107 @@ export function ConsoleView({
   const [newThreadProvider, setNewThreadProvider] = useState("codex");
   const [claudeSupported, setClaudeSupported] = useState(false);
 
-  const projectsOwner = useRef("");
+  const autoProjectName = useRef("");
   const selection = useRef({ deviceId, projectId });
   selection.current = { deviceId, projectId };
 
   const device = devices.find((d) => d.device_id === deviceId);
+  const deviceConnected = device?.state === "connected";
   const project = projects.find((p) => p.id === projectId);
   const pairReady =
     pairMode === "code"
       ? pairText.replace(/[^A-Z0-9]/g, "").length === 6
       : pairText.trim().length > 0;
 
-  const openTab = useCallback(
-    (tid: string, label?: string) => {
-      // If already open, just switch to it
-      const existing = tabs.find(
-        (t) =>
-          t.deviceId === deviceId &&
-          t.projectId === projectId &&
-          t.threadId === tid,
-      );
-      if (existing) {
-        setActiveTabId(existing.id);
-        setThreadId(tid);
-        setStage("chat");
-        return;
+  const openInMainWindow = useCallback(
+    async (
+      targetDeviceId?: string,
+      targetProjectId?: string,
+      targetThreadId?: string,
+    ): Promise<boolean> => {
+      if (!api.openWorkspace) return false;
+      try {
+        await api.openWorkspace(
+          targetDeviceId ?? (deviceId || null),
+          targetProjectId ?? (projectId || null),
+          targetThreadId ?? null,
+        );
+        return true;
+      } catch {
+        return false;
       }
-      if (tabs.filter((tab) => tab.deviceId === deviceId).length >= 4) {
-        setError("每台设备最多打开 4 个对话标签，请先关闭一个再打开新对话。");
-        return;
-      }
-      const tabId = crypto.randomUUID();
-      const thread = threads.find((t) => t.id === tid);
-      setTabs((prev) => [
-        ...prev,
-        {
-          id: tabId,
-          deviceId,
-          projectId,
-          threadId: tid,
-          label: label ?? thread?.title ?? "对话",
-          status: thread?.status ?? "idle",
-        },
-      ]);
-      setActiveTabId(tabId);
-      setThreadId(tid);
-      setStage("chat");
     },
-    [tabs, threads, deviceId, projectId],
+    [api, deviceId, projectId],
   );
 
-  const closeTab = useCallback(
-    (tabId: string) => {
-      const idx = tabs.findIndex((t) => t.id === tabId);
-      const next = tabs.filter((t) => t.id !== tabId);
-      setTabs(next);
+  const openTab = useCallback(
+    (tid: string, label?: string) => {
+      const openInline = () => {
+        const existing = tabs.find(
+          (t) => t.deviceId === deviceId && t.threadId === tid,
+        );
+        if (existing) {
+          setActiveTabId(existing.id);
+          setThreadId(tid);
+          setStage("chat");
+          return;
+        }
+        if (tabs.filter((tab) => tab.deviceId === deviceId).length >= 4) {
+          setError("每台设备最多打开 4 个对话标签。请先关闭一个标签。");
+          return;
+        }
+        const tabId = crypto.randomUUID();
+        const thread = threads.find((t) => t.id === tid);
+        setTabs((prev) => [
+          ...prev,
+          {
+            id: tabId,
+            deviceId,
+            threadId: tid,
+            label: label ?? thread?.title ?? "对话",
+            status: thread?.status ?? "idle",
+          },
+        ]);
+        setActiveTabId(tabId);
+        setThreadId(tid);
+        setStage("chat");
+      };
+      if (isTauri()) {
+        void openInMainWindow(deviceId, projectId, tid).then((opened) => {
+          if (!opened) openInline();
+        });
+        return;
+      }
+      openInline();
+    },
+    [deviceId, openInMainWindow, projectId, tabs, threads],
+  );
+
+  const closeTab = useCallback((tabId: string) => {
+    setTabs((prev) => {
+      const idx = prev.findIndex((t) => t.id === tabId);
+      const next = prev.filter((t) => t.id !== tabId);
       if (activeTabId === tabId) {
+        // Switch to adjacent tab or clear
         const newActive = next[Math.min(idx, next.length - 1)];
         setActiveTabId(newActive?.id ?? "");
         setThreadId(newActive?.threadId ?? "");
+        if (newActive) setDeviceId(newActive.deviceId);
         if (!newActive) setStage("threads");
       }
-    },
-    [activeTabId, tabs],
-  );
-
-  // Device removal closes only its tabs and stops their sync loops.
-  useEffect(() => {
-    setTabs((prev) => {
-      const next = prev.filter((tab) =>
-        devices.some((d) => d.device_id === tab.deviceId),
-      );
-      return next.length === prev.length ? prev : next;
+      return next;
     });
-  }, [devices]);
-  useEffect(() => {
-    if (activeTabId && !tabs.some((tab) => tab.id === activeTabId)) {
-      setActiveTabId(tabs[0]?.id ?? "");
-      setThreadId(tabs[0]?.threadId ?? "");
-      if (!tabs.length) setStage("threads");
-    }
-  }, [tabs, activeTabId]);
+  }, [activeTabId]);
 
-  const switchTab = useCallback(
-    (tabId: string) => {
-      const tab = tabs.find((t) => t.id === tabId);
-      if (tab) {
-        setActiveTabId(tabId);
-        setThreadId(tab.threadId);
-        setStage("chat");
-      }
-    },
-    [tabs],
-  );
+  const switchTab = useCallback((tabId: string) => {
+    const tab = tabs.find((t) => t.id === tabId);
+    if (tab) {
+      setActiveTabId(tabId);
+      setDeviceId(tab.deviceId);
+      setThreadId(tab.threadId);
+      setStage("chat");
+    }
+  }, [tabs]);
 
   const openPairing = useCallback(() => {
     setPairing(true);
@@ -237,10 +251,35 @@ export function ConsoleView({
     setPairError(null);
   }, []);
 
+  const closeCreateProject = useCallback(() => {
+    setCreatingProject(false);
+    setBrowsingDir(false);
+    setNewProjectName("");
+    setNewProjectPath("");
+    autoProjectName.current = "";
+  }, []);
+
+  const handleSelectRemoteDir = useCallback(
+    (selectedPath: string) => {
+      setNewProjectPath(selectedPath);
+      const base =
+        selectedPath.replace(/\/+$/, "").split("/").filter(Boolean).pop() ?? "";
+      if (
+        base &&
+        (!newProjectName.trim() || newProjectName === autoProjectName.current)
+      ) {
+        setNewProjectName(base);
+        autoProjectName.current = base;
+      }
+      setBrowsingDir(false);
+    },
+    [newProjectName],
+  );
+
   // --- keyboard back navigation ---
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key !== "Escape" || removeTarget) return;
+      if (event.key !== "Escape" || removeTarget || relayTarget || browsingDir) return;
       if (pairing) {
         event.preventDefault();
         event.stopImmediatePropagation();
@@ -250,7 +289,7 @@ export function ConsoleView({
       if (creatingProject) {
         event.preventDefault();
         event.stopImmediatePropagation();
-        setCreatingProject(false);
+        closeCreateProject();
         return;
       }
       if (creatingThread) {
@@ -274,10 +313,13 @@ export function ConsoleView({
     window.addEventListener("keydown", onKeyDown, true);
     return () => window.removeEventListener("keydown", onKeyDown, true);
   }, [
+    browsingDir,
+    closeCreateProject,
     closePairing,
     creatingProject,
     creatingThread,
     pairing,
+    relayTarget,
     removeTarget,
     stage,
   ]);
@@ -285,11 +327,35 @@ export function ConsoleView({
   // --- load devices ---
   useEffect(() => {
     let cancelled = false;
+    let eventVersion = 0;
+    const latestEvents = new Map<
+      string,
+      { version: number; event: ControllerDeviceEvent }
+    >();
     const load = async () => {
+      const version = eventVersion;
       try {
         const list = await api.listDevices();
         if (!cancelled) {
-          setDevices(list);
+          // Native list replies may predate a disconnect delivered while IPC was pending.
+          setDevices((previous) =>
+            list.map((device) => {
+              const latest = latestEvents.get(device.device_id);
+              const newerEvent = latest && latest.version > version ? latest.event : undefined;
+              const prior = previous.find((d) => d.device_id === device.device_id);
+              return {
+                ...device,
+                state: (newerEvent?.state as ControllerDevice["state"]) ?? device.state,
+                path_kind:
+                  (newerEvent?.path_kind as ControllerDevice["path_kind"]) ??
+                  device.path_kind ?? prior?.path_kind ?? null,
+                detail:
+                  newerEvent !== undefined
+                    ? (newerEvent.detail ?? null)
+                    : (device.state === "connected" ? null : (prior?.detail ?? null)),
+              };
+            }),
+          );
           setDeviceId((prev) =>
             list.some((d) => d.device_id === prev)
               ? prev
@@ -303,11 +369,12 @@ export function ConsoleView({
         if (!cancelled) setError(normalizeError(e).message);
       }
     };
-    void load();
     const timer = setInterval(() => void load(), 5000);
     let unsub: (() => void) | undefined;
     void api
       .subscribe((event: ControllerDeviceEvent) => {
+        if (cancelled) return;
+        latestEvents.set(event.device_id, { version: ++eventVersion, event });
         setDevices((prev) =>
           prev.map((d) =>
             d.device_id === event.device_id
@@ -317,17 +384,20 @@ export function ConsoleView({
                   path_kind:
                     (event.path_kind as ControllerDevice["path_kind"]) ??
                     d.path_kind,
+                  detail:
+                    event.detail ?? (event.state === "connected" ? null : d.detail ?? null),
                 }
               : d,
           ),
         );
       })
       .then((fn) => {
-        if (cancelled) fn();
-        else unsub = fn;
+        if (cancelled) { fn(); return; }
+        unsub = fn;
+        void load();
       })
       .catch((cause) => {
-        if (!cancelled) setError(normalizeError(cause).message);
+        if (!cancelled) { setError(normalizeError(cause).message); void load(); }
       });
     return () => {
       cancelled = true;
@@ -336,59 +406,82 @@ export function ConsoleView({
     };
   }, [api]);
 
-  // --- load projects when device changes ---
+  // Reset catalog ownership only when the remote identity changes.
   useEffect(() => {
-    let cancelled = false;
-    projectsOwner.current = "";
     setProjects([]);
     setProjectId("");
-    setCreatingProject(false);
     setClaudeSupported(false);
-    setNewThreadProvider("codex");
+    setCatalogError(null);
+    setCreatingProject(false);
+    setBrowsingDir(false);
+    autoProjectName.current = "";
+  }, [api, deviceId]);
+
+  const deviceDetail = device?.detail ?? null;
+  const deviceState = device?.state ?? null;
+
+  // Pool insertion starts a background dial; it does not mean RPCs are ready.
+  useEffect(() => {
+    let cancelled = false;
     if (!deviceId) return;
+    if (!deviceConnected) {
+      setCatalogError(
+        deviceState === "failed" && deviceDetail
+          ? `远程设备连接失败（${deviceDetail}），正在等待连接恢复。`
+          : "远程设备连接尚未就绪，正在等待连接恢复。",
+      );
+      return;
+    }
+    let loading = false;
     const load = async () => {
+      if (loading) return;
+      loading = true;
       try {
-        const list = await api.listProjects(deviceId);
-        if (!cancelled) {
-          projectsOwner.current = deviceId;
+        const [projectResult, environmentResult] = await Promise.allSettled([
+          api.listProjects(deviceId), api.describeEnvironment(deviceId),
+        ]);
+        if (cancelled) return;
+        const failures: string[] = [];
+        if (projectResult.status === "fulfilled") {
+          const list = projectResult.value;
           setProjects(list);
-          setProjectId((prev) =>
-            list.some((p) => p.id === prev) ? prev : (list[0]?.id ?? ""),
-          );
+          setProjectId(prev => list.some(p => p.id === prev) ? prev : (list[0]?.id ?? ""));
+        } else {
+          const failure = normalizeError(projectResult.reason);
+          failures.push(`同步项目失败（${failure.code}）：${failure.message}`);
         }
-      } catch (e) {
-        if (!cancelled) setError(normalizeError(e).message);
-      }
+        if (environmentResult.status === "fulfilled") {
+          setClaudeSupported(environmentResult.value.capabilities.includes("managed_claude_v1"));
+        } else {
+          const failure = normalizeError(environmentResult.reason);
+          failures.push(`同步 Agent 能力失败（${failure.code}）：${failure.message}`);
+        }
+        setCatalogError(failures.join("；") || null);
+      } finally { loading = false; }
     };
     void load();
-    void api
-      .describeEnvironment(deviceId)
-      .then((env) => {
-        if (!cancelled) {
-          setClaudeSupported(env.capabilities.includes("managed_claude_v1"));
-        }
-      })
-      .catch(() => {});
     const timer = setInterval(() => void load(), 5000);
     return () => {
       cancelled = true;
       clearInterval(timer);
     };
-  }, [api, deviceId]);
+  }, [api, deviceId, deviceConnected, deviceState, deviceDetail]);
 
   // --- load threads when project changes ---
   useEffect(() => {
     let cancelled = false;
     setThreads([]);
     setThreadId("");
+    setThreadListError(null);
     setCreatingThread(false);
-    if (!projectId || !deviceId || projectsOwner.current !== deviceId) return;
+    if (!projectId || !deviceId) return;
     const load = async () => {
       try {
         const list = await api.listThreads(deviceId, projectId);
-        if (!cancelled) setThreads(list);
+        if (!cancelled) { setThreads(list); setThreadListError(null); }
       } catch (e) {
-        if (!cancelled) setError(normalizeError(e).message);
+        const failure = normalizeError(e);
+        if (!cancelled) setThreadListError(`同步对话列表失败（${failure.code}）：${failure.message}`);
       }
     };
     void load();
@@ -405,15 +498,10 @@ export function ConsoleView({
       if (busy) return;
       setBusy(true);
       setError(null);
-      const owner = selection.current;
       try {
         await op();
       } catch (e) {
-        if (
-          selection.current.deviceId === owner.deviceId &&
-          selection.current.projectId === owner.projectId
-        )
-          setError(normalizeError(e).message);
+        setError(normalizeError(e).message);
       } finally {
         setBusy(false);
       }
@@ -443,6 +531,30 @@ export function ConsoleView({
     }
   }, [api, pairText, pairBusy, pairMode, pairReady]);
 
+  const saveDeviceRelay = useCallback(
+    async (update: DeviceRelayUpdate) => {
+      if (!relayTarget || relayBusy) return;
+      setRelayBusy(true);
+      setRelayError(null);
+      try {
+        const updated = await api.updateDeviceRelay(relayTarget.device_id, update);
+        setDevices((prev) =>
+          prev.map((d) =>
+            d.device_id === updated.device_id
+              ? { ...d, relay_url: updated.relay_url, state: updated.state, detail: null }
+              : d,
+          ),
+        );
+        setRelayTarget(null);
+      } catch (e) {
+        setRelayError(normalizeError(e).message);
+      } finally {
+        setRelayBusy(false);
+      }
+    },
+    [api, relayBusy, relayTarget],
+  );
+
   const confirmRemove = useCallback(async () => {
     if (!removeTarget) return;
     const targetId = removeTarget.device_id;
@@ -451,7 +563,8 @@ export function ConsoleView({
       const list = await api.listDevices();
       setDevices(list);
       setRemoveTarget(null);
-      if (selection.current.deviceId === targetId) {
+      setTabs(prev => prev.filter(tab => tab.deviceId !== targetId));
+      if (deviceId === targetId) {
         setDeviceId(list[0]?.device_id ?? "");
         setProjectId("");
         setThreadId("");
@@ -534,9 +647,7 @@ export function ConsoleView({
                     className="console-pair-code-input"
                     placeholder="ABC-123"
                     value={pairText}
-                    onChange={(e) =>
-                      setPairText(formatPairCode(e.target.value))
-                    }
+                    onChange={(e) => setPairText(formatPairCode(e.target.value))}
                     maxLength={7}
                     autoComplete="off"
                     spellCheck={false}
@@ -599,13 +710,23 @@ export function ConsoleView({
             <>
               <div className="section-head">
                 <h2>远程设备</h2>
-                <button
-                  type="button"
-                  className="text-button"
-                  onClick={openPairing}
-                >
-                  + 配对
-                </button>
+                <div className="console-head-actions">
+                  <button
+                    type="button"
+                    className="text-button"
+                    title="在独立主窗口打开工作台"
+                    onClick={() => void openInMainWindow(deviceId || undefined)}
+                  >
+                    打开工作台
+                  </button>
+                  <button
+                    type="button"
+                    className="text-button"
+                    onClick={openPairing}
+                  >
+                    + 配对
+                  </button>
+                </div>
               </div>
               <div className="console-list-group">
                 {devices.map((d) => (
@@ -635,6 +756,18 @@ export function ConsoleView({
                     </button>
                     <button
                       type="button"
+                      className="icon-button relay-button"
+                      aria-label={`中继设置 ${d.name}`}
+                      title="中继设置"
+                      onClick={() => {
+                        setRelayError(null);
+                        setRelayTarget(d);
+                      }}
+                    >
+                      <Icon name="settings" size={12} />
+                    </button>
+                    <button
+                      type="button"
                       className="icon-button revoke-button"
                       aria-label={`移除 ${d.name}`}
                       onClick={() => setRemoveTarget(d)}
@@ -656,7 +789,7 @@ export function ConsoleView({
               <div className="console-center-empty">
                 <EmptyState
                   title="尚未配对远程设备"
-                  description="连接另一台 Mac，从这里查看项目并操控其上的 Agent。"
+                  description="连接另一台 Mac，或直接打开本机工作台管理本地项目与对话。"
                   icon="laptop"
                 >
                   <button
@@ -665,6 +798,14 @@ export function ConsoleView({
                     onClick={openPairing}
                   >
                     配对远程设备
+                  </button>
+                  <button
+                    type="button"
+                    className="button secondary full"
+                    style={{ marginTop: 8 }}
+                    onClick={() => void openInMainWindow(LOCAL_DEVICE_ID)}
+                  >
+                    打开本机工作台
                   </button>
                 </EmptyState>
               </div>
@@ -675,160 +816,217 @@ export function ConsoleView({
         {/* Projects section */}
         {deviceId && (
           <div className="console-projects-section">
-            <div className="console-subbar console-narrow-only">
-              <button
-                type="button"
-                className="icon-button"
-                aria-label="返回远程设备"
-                onClick={() => setStage("devices")}
-              >
-                <Icon name="arrow" size={14} />
-              </button>
-              <div className="console-subbar-title">
-                <h2 title={device?.name}>{device?.name ?? "远程设备"}</h2>
-                {device && (
-                  <small className="console-device-meta">
-                    <span
-                      className={`status-dot ${deviceStatusTone(device.state)}`}
-                    />
-                    {deviceStatusLabel(device)}
-                  </small>
-                )}
-              </div>
-              <button
-                type="button"
-                className="text-button"
-                onClick={() => setCreatingProject((v) => !v)}
-              >
-                {creatingProject ? "取消" : "+ 添加"}
-              </button>
-            </div>
-
-            <div className="console-section-body">
-              <div className="section-head console-wide-only">
-                <h2>项目</h2>
-                <button
-                  type="button"
-                  className="text-button"
-                  onClick={() => setCreatingProject((v) => !v)}
-                >
-                  {creatingProject ? "取消" : "+ 添加"}
-                </button>
-              </div>
-
-              {creatingProject && (
-                <form
-                  className="console-inline-form"
-                  onSubmit={(e) => {
-                    e.preventDefault();
-                    void action(async () => {
-                      const created = await api.createProject(
-                        deviceId,
-                        newId(),
-                        newProjectPath.trim(),
-                        newProjectName.trim(),
-                      );
-                      const updated = await api.listProjects(deviceId);
-                      if (selection.current.deviceId !== deviceId) return;
-                      setProjects(updated);
-                      setProjectId(created.id);
-                      setCreatingProject(false);
-                      setNewProjectName("");
-                      setNewProjectPath("");
-                      setStage("threads");
-                    });
-                  }}
-                >
-                  <div className="field">
-                    <label htmlFor="console-project-name">项目名称</label>
-                    <input
-                      id="console-project-name"
-                      value={newProjectName}
-                      onChange={(e) => setNewProjectName(e.target.value)}
-                      placeholder="例如：my-app"
-                      required
-                      maxLength={128}
-                    />
-                  </div>
-                  <div className="field">
-                    <label htmlFor="console-project-path">远程目录路径</label>
-                    <input
-                      id="console-project-path"
-                      value={newProjectPath}
-                      onChange={(e) => setNewProjectPath(e.target.value)}
-                      placeholder="/Users/…/project"
-                      required
-                    />
-                  </div>
-                  <div className="console-pair-actions">
-                    <button
-                      type="button"
-                      className="button secondary"
-                      onClick={() => setCreatingProject(false)}
-                      disabled={busy}
-                    >
-                      取消
-                    </button>
-                    <button
-                      type="submit"
-                      className="button primary"
-                      disabled={busy}
-                    >
-                      {busy ? "创建中…" : "创建"}
-                    </button>
-                  </div>
-                </form>
-              )}
-
-              {projects.length ? (
-                <div className="console-list-group">
-                  {projects.map((p) => (
-                    <button
-                      type="button"
-                      key={p.id}
-                      className={`console-nav-row ${projectId === p.id ? "active" : ""}`}
-                      onClick={() => selectProject(p.id)}
-                    >
-                      <span className="console-row-badge">
-                        <Icon name="folder" size={14} />
-                      </span>
-                      <div className="console-device-info">
-                        <span className="name" title={p.name}>
-                          {p.name}
-                        </span>
-                        <small title={p.canonical_root}>
-                          {p.canonical_root}
+            {browsingDir ? (
+              <RemoteFolderPicker
+                api={api}
+                deviceId={deviceId}
+                deviceName={device?.name ?? "远程 Mac"}
+                initialPath={newProjectPath}
+                onSelect={handleSelectRemoteDir}
+                onCancel={() => setBrowsingDir(false)}
+              />
+            ) : (
+              <>
+                <div className="console-subbar console-narrow-only">
+                  <button
+                    type="button"
+                    className="icon-button"
+                    aria-label={creatingProject ? "返回项目列表" : "返回远程设备"}
+                    onClick={() =>
+                      creatingProject
+                        ? closeCreateProject()
+                        : setStage("devices")
+                    }
+                  >
+                    <Icon name="arrow" size={14} />
+                  </button>
+                  <div className="console-subbar-title">
+                    {creatingProject ? (
+                      <>
+                        <h2>新建项目</h2>
+                        <small title={device?.name}>
+                          {device?.name ?? "远程设备"}
                         </small>
-                      </div>
-                      <span
-                        className="console-chevron console-narrow-only"
-                        aria-hidden="true"
-                      >
-                        <Icon name="chevron" size={13} />
-                      </span>
-                    </button>
-                  ))}
-                </div>
-              ) : (
-                !creatingProject && (
-                  <div className="console-center-empty">
-                    <EmptyState
-                      title="暂无共享项目"
-                      description="在这台 Mac 上添加项目目录，开始与远程 Agent 协作。"
-                      icon="folder"
-                    >
-                      <button
-                        type="button"
-                        className="button primary full"
-                        onClick={() => setCreatingProject(true)}
-                      >
-                        添加项目
-                      </button>
-                    </EmptyState>
+                      </>
+                    ) : (
+                      <>
+                        <h2 title={device?.name}>
+                          {device?.name ?? "远程设备"}
+                        </h2>
+                        {device && (
+                          <small className="console-device-meta">
+                            <span
+                              className={`status-dot ${deviceStatusTone(device.state)}`}
+                            />
+                            {deviceStatusLabel(device)}
+                          </small>
+                        )}
+                      </>
+                    )}
                   </div>
-                )
-              )}
-            </div>
+                  {!creatingProject && (
+                    <button
+                      type="button"
+                      className="text-button"
+                      onClick={() => setCreatingProject(true)}
+                    >
+                      + 添加
+                    </button>
+                  )}
+                </div>
+
+                <div className="console-section-body">
+                  <div className="section-head console-wide-only">
+                    <h2>项目</h2>
+                    <button
+                      type="button"
+                      className="text-button"
+                      onClick={() =>
+                        creatingProject
+                          ? closeCreateProject()
+                          : setCreatingProject(true)
+                      }
+                    >
+                      {creatingProject ? "取消" : "+ 添加"}
+                    </button>
+                  </div>
+
+                  {creatingProject && (
+                    <form
+                      className="console-inline-form"
+                      onSubmit={(e) => {
+                        e.preventDefault();
+                        void action(async () => {
+                          const created = await api.createProject(
+                            deviceId,
+                            newId(),
+                            newProjectPath.trim(),
+                            newProjectName.trim(),
+                          );
+                          const updated = await api.listProjects(deviceId);
+                          if (selection.current.deviceId !== deviceId) return;
+                          setProjects(updated);
+                          setProjectId(created.id);
+                          closeCreateProject();
+                          const opened = await openInMainWindow(
+                            deviceId,
+                            created.id,
+                          );
+                          if (!opened) {
+                            setStage("threads");
+                          }
+                        });
+                      }}
+                    >
+                      <div className="field">
+                        <label htmlFor="console-project-path">远程目录</label>
+                        <div className="input-row">
+                          <input
+                            id="console-project-path"
+                            value={newProjectPath}
+                            onChange={(e) => setNewProjectPath(e.target.value)}
+                            placeholder="/Users/…/project"
+                            required
+                          />
+                          <button
+                            type="button"
+                            className="button secondary compact"
+                            disabled={busy}
+                            onClick={() => setBrowsingDir(true)}
+                          >
+                            选择
+                          </button>
+                        </div>
+                        <p className="subtle console-field-hint">
+                          点击「选择」浏览远程 Mac 目录，或手动输入路径。
+                        </p>
+                      </div>
+                      <div className="field">
+                        <label htmlFor="console-project-name">项目名称</label>
+                        <input
+                          id="console-project-name"
+                          value={newProjectName}
+                          onChange={(e) => setNewProjectName(e.target.value)}
+                          placeholder="选择目录后自动填充"
+                          required
+                          maxLength={128}
+                        />
+                      </div>
+                      <div className="console-pair-actions">
+                        <button
+                          type="button"
+                          className="button secondary"
+                          onClick={closeCreateProject}
+                          disabled={busy}
+                        >
+                          取消
+                        </button>
+                        <button
+                          type="submit"
+                          className="button primary"
+                          disabled={
+                            busy ||
+                            !newProjectPath.trim() ||
+                            !newProjectName.trim()
+                          }
+                        >
+                          {busy ? "创建中…" : "创建"}
+                        </button>
+                      </div>
+                    </form>
+                  )}
+
+                  {projects.length ? (
+                    <div className="console-list-group">
+                      {projects.map((p) => (
+                        <button
+                          type="button"
+                          key={p.id}
+                          className={`console-nav-row ${projectId === p.id ? "active" : ""}`}
+                          onClick={() => selectProject(p.id)}
+                        >
+                          <span className="console-row-badge">
+                            <Icon name="folder" size={14} />
+                          </span>
+                          <div className="console-device-info">
+                            <span className="name" title={p.name}>
+                              {p.name}
+                            </span>
+                            <small title={p.canonical_root}>
+                              {p.canonical_root}
+                            </small>
+                          </div>
+                          <span
+                            className="console-chevron console-narrow-only"
+                            aria-hidden="true"
+                          >
+                            <Icon name="chevron" size={13} />
+                          </span>
+                        </button>
+                      ))}
+                    </div>
+                  ) : (
+                    !creatingProject && (
+                      <div className="console-center-empty">
+                        <EmptyState
+                          title="暂无共享项目"
+                          description="在这台 Mac 上添加项目目录，开始与远程 Agent 协作。"
+                          icon="folder"
+                        >
+                          <button
+                            type="button"
+                            className="button primary full"
+                            onClick={() => setCreatingProject(true)}
+                          >
+                            添加项目
+                          </button>
+                        </EmptyState>
+                      </div>
+                    )
+                  )}
+                </div>
+              </>
+            )}
           </div>
         )}
       </aside>
@@ -884,15 +1082,8 @@ export function ConsoleView({
                         newThreadProvider,
                         newThreadTitle.trim() || "新对话",
                       );
-                      const updated = await api.listThreads(
-                        deviceId,
-                        projectId,
-                      );
-                      if (
-                        selection.current.deviceId !== deviceId ||
-                        selection.current.projectId !== projectId
-                      )
-                        return;
+                      const updated = await api.listThreads(deviceId, projectId);
+                      if (selection.current.deviceId !== deviceId || selection.current.projectId !== projectId) return;
                       setThreads(updated);
                       openTab(created.id, created.title);
                       setNewThreadTitle("");
@@ -1016,7 +1207,7 @@ export function ConsoleView({
                   <div
                     key={tab.id}
                     className={`console-tab ${tab.id === activeTabId ? "active" : ""}`}
-                    title={`${devices.find((d) => d.device_id === tab.deviceId)?.name ?? "远程设备"} · ${tab.label}`}
+                    title={tab.label}
                   >
                     <button
                       type="button"
@@ -1025,9 +1216,7 @@ export function ConsoleView({
                       className="console-tab-trigger"
                       onClick={() => switchTab(tab.id)}
                     >
-                      {active(tab.status) && (
-                        <span className="status-dot connecting" />
-                      )}
+                      {active(tab.status) && <span className="status-dot connecting" />}
                       <span className="console-tab-label">{tab.label}</span>
                     </button>
                     <button
@@ -1059,29 +1248,16 @@ export function ConsoleView({
                   className="console-tab-panel"
                   hidden={tab.id !== activeTabId}
                 >
-                  {/* Hidden tabs retain drafts, pending outcomes and their own sync loop. */}
-                  <ConsoleChat
-                    api={api}
-                    deviceId={tab.deviceId}
-                    deviceName={
-                      devices.find((d) => d.device_id === tab.deviceId)?.name
-                    }
-                    threadId={tab.threadId}
-                    onTitle={(title) =>
-                      setTabs((prev) =>
-                        prev.map((t) =>
-                          t.id === tab.id ? { ...t, label: title } : t,
-                        ),
-                      )
-                    }
-                    onStatus={(status) =>
-                      setTabs((prev) =>
-                        prev.map((t) =>
-                          t.id === tab.id ? { ...t, status } : t,
-                        ),
-                      )
-                    }
-                  />
+                  {/* Keep tab state alive; only the active tab owns a poll loop. */}
+                    <ConsoleChat
+                      api={api}
+                      deviceId={tab.deviceId}
+                      threadId={tab.threadId}
+                      active={tab.id === activeTabId}
+                      deviceConnected={devices.some(d => d.device_id === tab.deviceId && d.state === "connected")}
+                      onTitle={(title) => setTabs((prev) => prev.map((t) => t.id === tab.id && t.label !== title ? { ...t, label: title } : t))}
+                      onStatus={(status) => setTabs((prev) => prev.map((t) => t.id === tab.id && t.status !== status ? { ...t, status } : t))}
+                    />
                 </div>
               ))}
             </div>
@@ -1105,19 +1281,32 @@ export function ConsoleView({
         )}
       </section>
 
-      {error && (
+      {(error ?? catalogError ?? threadListError) && (
         <div className="console-error-bar" role="alert">
           <Icon name="alert" size={14} />
-          <span>{error}</span>
+          <span>{error ?? catalogError ?? threadListError}</span>
           <button
             type="button"
             className="icon-button"
             aria-label="关闭错误提示"
-            onClick={() => setError(null)}
+            onClick={() => { setError(null); setCatalogError(null); setThreadListError(null); }}
           >
             <Icon name="close" size={12} />
           </button>
         </div>
+      )}
+
+      {relayTarget && (
+        <DeviceRelayDialog
+          device={relayTarget}
+          busy={relayBusy}
+          error={relayError}
+          onSave={saveDeviceRelay}
+          onCancel={() => {
+            setRelayTarget(null);
+            setRelayError(null);
+          }}
+        />
       )}
 
       {removeTarget && (

@@ -132,6 +132,20 @@ export function ConfirmDialog({
   );
 }
 
+export function classifyPairedDevice(name: string): {
+  kind: "desktop" | "tablet" | "phone";
+  icon: "laptop" | "phone";
+  label: string;
+} {
+  if (/mac|macbook|imac|desktop|pc|windows|linux|laptop|电脑|桌面|台式/i.test(name)) {
+    return { kind: "desktop", icon: "laptop", label: "电脑" };
+  }
+  if (/ipad|tablet|平板/i.test(name)) {
+    return { kind: "tablet", icon: "phone", label: "平板" };
+  }
+  return { kind: "phone", icon: "phone", label: "手机" };
+}
+
 export function relativeTime(value: string | null): string {
   if (!value) return "尚无连接记录";
   const seconds = Math.max(0, (Date.now() - Date.parse(value)) / 1000);

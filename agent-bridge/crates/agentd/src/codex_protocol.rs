@@ -446,14 +446,20 @@ fn public_item(
             if let Some(parts) = item.get("summary").and_then(Value::as_array) {
                 let text = parts
                     .iter()
-                    .filter_map(Value::as_str)
+                    .filter_map(|part| {
+                        part.as_str()
+                            .or_else(|| part.get("text").and_then(Value::as_str))
+                    })
+                    .filter(|s| !s.trim().is_empty())
                     .collect::<Vec<_>>()
                     .join("\n\n");
-                events.push(CodexEvent::PublicSummary {
-                    turn_id: turn_id.into(),
-                    item_id: id.into(),
-                    text: checked_text(&text)?,
-                });
+                if !text.is_empty() {
+                    events.push(CodexEvent::PublicSummary {
+                        turn_id: turn_id.into(),
+                        item_id: id.into(),
+                        text: checked_text(&text)?,
+                    });
+                }
             }
         }
         Some(
@@ -486,7 +492,7 @@ fn public_item(
             };
             // Only fields explicitly representing tool inputs/outputs are public.
             // Tool errors are represented by status, never arbitrary diagnostics.
-            let input = ["command", "arguments", "changes", "action"]
+            let input = ["command", "query", "arguments", "changes", "action"]
                 .iter()
                 .find_map(|key| public_value(item.get(*key)));
             let output = ["aggregatedOutput", "result", "contentItems"]

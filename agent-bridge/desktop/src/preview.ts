@@ -89,7 +89,54 @@ export function previewBridge(state: string): Bridge {
   };
   const managed: ThreadSnapshot = { environment_id: "preview", sequence: "1", thread: { id: "preview-thread", project_id: "preview-project", provider_id: "codex", title: "检查项目构建", cwd: "/Users/demo/project", status: "idle", revision: "1", created_at: "now", updated_at: "now" }, messages: [{ id: "user", thread_id: "preview-thread", run_id: "run", client_message_id: "input", role: "user", content: { text: "检查构建配置，并解释需要修改的地方。" }, revision: "1" }, { id: "answer", thread_id: "preview-thread", run_id: "run", client_message_id: null, role: "assistant", content: { text: "示例回复：项目构建已完成。手机和 Mac 会显示同一份消息记录。" }, revision: "1" }], runs: [], approvals: [], has_older_messages: false };
   return {
-    managedEnvironment: async () => ({ capabilities: ["managed_execution_v1", "managed_claude_v1"] }),
+    managedEnvironment: async () => ({
+      environment_id: "preview-local",
+      capabilities: [
+        "managed_execution_v1",
+        "managed_image_attachments_v1",
+        "managed_claude_v1",
+        "managed_models_v1",
+        "managed_provider_switch_v1",
+      ],
+    }),
+    localAgentModels: async (agentId: string) =>
+      agentId === "claude"
+        ? [
+            { id: "claude-sonnet-4-5", name: "Claude Sonnet 4.5" },
+            { id: "claude-opus-4-1", name: "Claude Opus 4.1" },
+          ]
+        : [
+            { id: "gpt-5.4", name: "GPT-5.4" },
+            { id: "gpt-5.3-codex", name: "GPT-5.3 Codex" },
+          ],
+    localGitBranches: async () => ({
+      is_git_repo: true,
+      repo_root: "/Users/demo/project",
+      current_branch: "main",
+      branches: ["main", "feat/workspace"],
+    }),
+    localListDirectory: async (path: string) => {
+      const normalized = path.trim() || "~";
+      if (normalized === "~" || normalized === "/Users/demo") {
+        return {
+          path: "/Users/demo",
+          parent: null,
+          entries: [
+            { name: "project", path: "/Users/demo/project", is_project: true },
+            { name: "workspace", path: "/Users/demo/workspace", is_project: false },
+          ],
+          truncated: false,
+        };
+      }
+      return {
+        path: normalized,
+        parent: "/Users/demo",
+        entries: [],
+        truncated: false,
+      };
+    },
+    localCreateDirectory: unavailable,
+    openWorkspace: unavailable,
     managedProjects: async () => state === "managed" ? [{ id: "preview-project", name: "ArcLink 示例项目", canonical_root: "/Users/demo/project", created_at: "now", updated_at: "now" }] : [],
     managedCreateProject: unavailable,
     managedShareProject: unavailable,
@@ -102,6 +149,7 @@ export function previewBridge(state: string): Bridge {
     managedInterrupt: unavailable,
     managedApproval: unavailable,
     managedProviderSet: unavailable,
+    managedModelSet: unavailable,
     updateStatus: unavailable,
     checkUpdate: unavailable,
     downloadUpdate: unavailable,
@@ -232,19 +280,72 @@ export function previewControllerBridge(state: string): ControllerBridge {
     pairByCode: unavailable,
     removeDevice: unavailable,
     renameDevice: unavailable,
+    updateDeviceRelay: unavailable,
     connect: unavailable,
     disconnect: unavailable,
     systemInfo: unavailable,
     listAgents: unavailable,
     listAgentProjects: unavailable,
-    listAgentModels: unavailable,
-    listDirectory: unavailable,
+    listAgentModels: async (_deviceId: string, agentId: string) =>
+      agentId === "claude"
+        ? [{ id: "claude-sonnet-4-5", name: "Claude Sonnet 4.5" }]
+        : [{ id: "gpt-5.4", name: "GPT-5.4" }],
+    listDirectory: async (_deviceId: string, path: string) => {
+      const normalized = path.trim() || "~";
+      if (normalized === "~" || normalized === "/Users/demo") {
+        return {
+          path: "/Users/demo",
+          parent: null,
+          entries: [
+            { name: "workspace", path: "/Users/demo/workspace", is_project: false },
+            { name: "Documents", path: "/Users/demo/Documents", is_project: false },
+          ],
+          truncated: false,
+        };
+      }
+      if (normalized === "/Users/demo/workspace" || normalized === "~/workspace") {
+        return {
+          path: "/Users/demo/workspace",
+          parent: "/Users/demo",
+          entries: [
+            {
+              name: "all-work",
+              path: "/Users/demo/workspace/all-work",
+              is_project: true,
+            },
+            {
+              name: "arclink-desktop",
+              path: "/Users/demo/workspace/arclink-desktop",
+              is_project: true,
+            },
+          ],
+          truncated: false,
+        };
+      }
+      return {
+        path: normalized,
+        parent: "/Users/demo/workspace",
+        entries: [],
+        truncated: false,
+      };
+    },
     createDirectory: unavailable,
-    listGitBranches: unavailable,
+    listGitBranches: async () => ({
+      is_git_repo: true,
+      repo_root: "/Users/demo/workspace/arclink-desktop",
+      current_branch: "main",
+      branches: ["main", "dev"],
+    }),
     prepareWorkspace: unavailable,
     describeEnvironment: async () => ({
       environment_id: "preview-env",
-      capabilities: ["managed_execution_v1", "managed_claude_v1"],
+      capabilities: [
+        "managed_execution_v1",
+        "managed_image_attachments_v1",
+        "managed_claude_v1",
+        "managed_models_v1",
+        "managed_provider_switch_v1",
+      ],
     }),
     listProjects: async () =>
       empty
@@ -277,6 +378,7 @@ export function previewControllerBridge(state: string): ControllerBridge {
     threadInterrupt: unavailable,
     threadApproval: unavailable,
     threadSetProvider: unavailable,
+    threadSetModel: unavailable,
     listProcesses: unavailable,
     startProcess: unavailable,
     stopProcess: unavailable,
@@ -285,5 +387,7 @@ export function previewControllerBridge(state: string): ControllerBridge {
     detachIo: unavailable,
     subscribe: async () => () => {},
     subscribeIo: async () => () => {},
+    openWorkspace: unavailable,
+    subscribeWorkspaceFocus: async () => () => {},
   };
 }

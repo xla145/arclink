@@ -42,30 +42,21 @@ impl ConnectionPool {
         key_path: &str,
         access_key: Option<&str>,
         app: AppHandle,
-    ) {
+    ) -> Result<(), agent_bridge_client::BridgeError> {
         let device_id = device.device_id.clone();
         if self.connections.contains_key(&device_id) {
-            return;
+            return Ok(());
         }
         let network = PeerNetworkConfig {
             relay_url: device.relay_url.clone(),
             relay_access_key: access_key.map(String::from),
             direct_addresses: device.direct_addresses.clone(),
         };
-        let conn = match BridgeConnection::with_network(
+        let conn = BridgeConnection::with_network(
             key_path.to_string(),
             device.endpoint_id.clone(),
             network,
-        ) {
-            Ok(c) => c,
-            Err(e) => {
-                log::warn!(
-                    "Controller: cannot create connection for {}: {e}",
-                    device.name
-                );
-                return;
-            }
-        };
+        )?;
         let keepalive = tokio::spawn(keepalive_loop(
             device_id.clone(),
             conn.clone(),
@@ -79,6 +70,26 @@ impl ConnectionPool {
                 keepalive: Some(keepalive),
             },
         );
+        Ok(())
+    }
+
+    /// Replace an existing connection (if any) and start dialing with updated settings.
+    pub async fn replace(
+        &mut self,
+        device: RemoteDevice,
+        key_path: &str,
+        access_key: Option<&str>,
+        app: AppHandle,
+    ) -> Result<(), agent_bridge_client::BridgeError> {
+        self.remove(&device.device_id).await;
+        self.add(device, key_path, access_key, app)
+    }
+
+    /// Whether the given device currently has a live connected transport.
+    pub fn is_connected(&self, device_id: &str) -> bool {
+        self.connections
+            .get(device_id)
+            .is_some_and(|m| m.connection.state() == ConnectionState::Connected)
     }
 
     /// Get the live connection for a device.
@@ -141,19 +152,30 @@ async fn keepalive_loop(device_id: String, conn: Arc<BridgeConnection>, app: App
     // Initial connect.
     emit_state(&app, &device_id, "connecting", None);
     let state = conn.connect().await;
-    emit_state(
-        &app,
-        &device_id,
-        state_label(&state),
-        fail_detail(&state),
-    );
+    let detail = fail_detail(&state);
+    match &state {
+        ConnectionState::Connected => {
+            log::info!("Controller: connected {device_id}");
+        }
+        ConnectionState::Failed { code, message } => {
+            log::warn!("Controller: initial connect failed for {device_id} ({code}): {message}");
+        }
+        other => {
+            log::info!(
+                "Controller: initial connect for {device_id} ended in {}",
+                state_label(other)
+            );
+        }
+    }
+    emit_state(&app, &device_id, state_label(&state), detail);
 
     loop {
         match conn.state() {
             ConnectionState::Connected => {
-                // Health check: ping every 30 seconds.
-                tokio::time::sleep(std::time::Duration::from_secs(30)).await;
-                if conn.ping().await.is_err() {
+                // Keep the 30-second healthy Ping cadence, but observe transport
+                // closure promptly rather than leaving devices green until then.
+                wait_for_healthcheck(&conn, std::time::Duration::from_secs(30)).await;
+                if conn.state() != ConnectionState::Connected || conn.ping().await.is_err() {
                     emit_state(&app, &device_id, "disconnected", None);
                     reconnect(&device_id, &conn, &app).await;
                 } else {
@@ -181,6 +203,17 @@ async fn keepalive_loop(device_id: String, conn: Arc<BridgeConnection>, app: App
     }
 }
 
+/// Wake for the regular probe or when QUIC closes. Polling the cheap native
+/// state avoids a new exported UniFFI API while bounding stale-online events.
+async fn wait_for_healthcheck(conn: &BridgeConnection, interval: std::time::Duration) {
+    let deadline = tokio::time::Instant::now() + interval;
+    while conn.state() == ConnectionState::Connected {
+        let now = tokio::time::Instant::now();
+        if now >= deadline { return; }
+        tokio::time::sleep((deadline - now).min(std::time::Duration::from_secs(1))).await;
+    }
+}
+
 /// Exponential-backoff reconnect: 2s → 5s → 10s → 30s (capped).
 async fn reconnect(device_id: &str, conn: &Arc<BridgeConnection>, app: &AppHandle) {
     const DELAYS: &[u64] = &[2, 5, 10, 30, 30, 30];
@@ -191,13 +224,25 @@ async fn reconnect(device_id: &str, conn: &Arc<BridgeConnection>, app: &AppHandl
         emit_state(app, device_id, "connecting", None);
         let state = conn.reconnect().await;
         let label = state_label(&state);
-        emit_state(app, device_id, label, fail_detail(&state));
+        let detail = fail_detail(&state);
+        emit_state(app, device_id, label, detail.clone());
         if matches!(state, ConnectionState::Connected) {
+            log::info!("Controller: reconnected {device_id}");
             return;
         }
-        // After 6 cycles of DELAYS, stop logging every attempt.
-        if attempt < 36 {
-            log::debug!("Controller: reconnect {device_id} attempt {attempt} → {label}");
+        // Log early attempts and periodic retries at WARN so diagnostics capture
+        // persistent failures without flooding the rotated log file.
+        if attempt < 3 || (attempt < 36 && attempt % 6 == 0) {
+            match detail {
+                Some(reason) => {
+                    log::warn!(
+                        "Controller: reconnect {device_id} attempt {attempt} → {label} ({reason})"
+                    );
+                }
+                None => {
+                    log::warn!("Controller: reconnect {device_id} attempt {attempt} → {label}");
+                }
+            }
         }
     }
 }

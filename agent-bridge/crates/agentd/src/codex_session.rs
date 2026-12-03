@@ -376,7 +376,7 @@ impl Actor {
         for image in input.images {
             content.push(json!({"type":"image","url":format!("data:image/jpeg;base64,{}", base64_encode(&image))}));
         }
-        let params = json!({"threadId":self.thread_id,"clientUserMessageId":input.client_message_id,"input":content});
+        let params = json!({"threadId":self.thread_id,"clientUserMessageId":input.client_message_id,"input":content,"summary":"auto"});
         let result = self.exchange("turn/start", params, true).await?;
         let id = result
             .get("turn")

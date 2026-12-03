@@ -1,3 +1,17 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0"><dict><key>LSUIElement</key><true/></dict></plist>
+<plist version="1.0">
+<dict>
+  <key>LSUIElement</key>
+  <true/>
+  <key>NSAppTransportSecurity</key>
+  <dict>
+    <key>NSAllowsArbitraryLoadsInWebContent</key>
+    <true/>
+  </dict>
+  <key>NSMicrophoneUsageDescription</key>
+  <string>ArcLink 使用麦克风为当前对话录音。</string>
+  <key>NSSpeechRecognitionUsageDescription</key>
+  <string>ArcLink 将录音在本机转成可编辑的对话草稿。</string>
+</dict>
+</plist>

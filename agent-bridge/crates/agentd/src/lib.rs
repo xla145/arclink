@@ -772,6 +772,17 @@ impl Daemon {
         self.processes
             .attach_options(peer, process_id, generation, resume, record_framed)
     }
+    pub async fn list_agent_models(&self, agent_id: &str) -> Vec<agent_projects::AgentModel> {
+        let spec = self
+            .adapters
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|spec| spec.id == agent_id)
+            .cloned();
+        let base = dirs::home_dir().unwrap_or_default();
+        agent_models::list(agent_id, &base, spec.as_ref()).await
+    }
     pub async fn shutdown(&self) -> Result<()> {
         let _mutation = self.mutation_gate.lock().await;
         {

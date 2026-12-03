@@ -116,44 +116,45 @@ Correct: keep the cache until daemon cancellation succeeds, preserving retry.
 
 See [the private relay contract](../backend/agent-bridge-private-relay.md) for additive APIs, QR metadata, Keychain namespaces, validation, shared endpoint leases and actual path reporting. Keep existing device identity, history and Agent lifecycle contracts.
 
-## Desktop remote controller
+## Workspace layout
 
-Persist registry changes atomically before publishing them in memory. Failed loads
-leave the registry read-only; failed writes preserve the previous saved devices.
-Stage each pairing credential under a unique reference, and delete only that
-staged item if registry persistence fails. Persist removal before disconnecting
-or deleting credentials. Reject already-paired endpoints before pairing or
-credential writes; desktop users remove that remote device before pairing again.
+The standalone workspace uses a docked tools panel above 960 CSS pixels. Cap
+the panel against the available main-column width so the conversation keeps at
+least 420 CSS pixels. At 960 pixels and below, tools open as an overlay and are
+collapsed by default. Preserve explicit visibility changes when resizing the
+window. While the overlay is open, make the covered conversation inert. Dismiss
+from the close button, scrim, or Escape, and restore focus to the corresponding
+toolbar toggle.
 
-Pairing bridge deadlines are 190 seconds for invitations and 210 seconds for
-short codes, covering connection, human approval and the 20-second HTTP request.
-A timeout does not authorize automatic replay. Release the invitation mutex
-before publishing a short code over HTTP. Confirmed quit and updater cleanup
-both close controller connections after stopping the owned host.
+Show the conversation name in the header for a single conversation and in the
+tab strip when several conversations are open. Keep the active tab visible when
+selection or strip width changes. Closing a focused tab moves focus to the
+remaining active tab or the workspace header when the strip disappears. Verify
+at the 840 × 560 native minimum and at 1200 × 760 with long names and multiple
+tabs, then check native window chrome separately.
 
-Console tabs own their device/project/thread identity. Switching sidebar selection
-must never retarget an existing tab's queries, sends, approvals or interrupts.
-Limit open tabs to four per device to reserve the host's eight stream slots for
-catalog, health and mutation RPCs. Activating an existing tab remains allowed at
-the limit; show a clear limit message without discarding tabs, and allow a new
-tab after one closes. Keep drafts and sync state stable across tab activation changes; close tabs and
-release their subscriptions when their owning device is removed. Stable callback
-identities or refs must prevent snapshot/status updates from restarting the sync
-loop. Guard delayed mutation results by their original tab/selection owner.
+### Composer and native workspace tools
 
-Console responses belong to the selected device/project/thread. Discard delayed
-results from a prior selection and dispose subscriptions that finish after
-unmount. Test persistence rollback, duplicate endpoint protection, pairing
-deadlines, late subscription cleanup and cross-device result isolation. Include
-multi-tab owner routing, draft retention, bounded snapshot/wait call counts,
-late callbacks after close and approval/interrupt routing tests.
+Attachment sends freeze the text, images and client message ID as one payload.
+An unknown outcome resolves through the authoritative message ID. Preserve
+draft edits made after the send started. Use the managed image capability to
+enable image sending to a remote host and keep text-only clients compatible.
 
-The short-code relay must be HTTPS-only at its reverse proxy (HTTP redirects).
-Codes expire after 120 seconds and are consumed once; cap active codes at 256,
-limit requests to 10 per IP and 120 globally per minute, and bound rate buckets
-to 4096. Trust proxy IP headers only from loopback. Responses prohibit caching;
-reject malformed/oversized bodies and enforce bounded socket reads. Do not log
-invitations or credentials.
+Voice input is owned by the window and originating conversation. Closing or
+changing the conversation releases capture and prevents late results from
+entering a different draft. Require on-device recognition and let the user
+review the inserted text before sending. Exercise permission prompts and
+actual capture in an ad-hoc-signed app in addition to React tests.
+
+Render arbitrary HTTP(S) content in an independent WKWebView without the Tauri
+IPC bootstrap, with its own temporary website data store. Confirm a test page
+on the same development origin cannot find ArcLink IPC. Hide the native view
+when its panel is covered by a workspace modal.
+
+Terminal sessions belong to a workspace window and a registered local project.
+Keep output bounded and preserve the read cursor across chunks, deliver Ctrl
+sequences to the terminal, and close owned sessions on window close or app
+shutdown. Run a real PTY check with resize and SIGINT in addition to React tests.
 
 ## Development credential storage
 

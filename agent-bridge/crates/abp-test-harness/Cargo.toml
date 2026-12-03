@@ -15,5 +15,6 @@ serde.workspace = true
 serde_json.workspace = true
 
 [dev-dependencies]
+agent-bridge-client = { path = "../agent-bridge-client" }
 tempfile.workspace = true
 bridge-network = { path = "../bridge-network" }

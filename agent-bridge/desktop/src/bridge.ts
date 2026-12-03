@@ -13,6 +13,11 @@ import type {
   Snapshot,
   ManagedProject, ManagedThread, ThreadSnapshot, ThreadReplay, ThreadHistory,
 } from "./types";
+import type {
+  AgentModel,
+  GitBranchInfo,
+  RemoteDirectoryListing,
+} from "./controllerTypes";
 
 export function normalizeError(error: unknown): BridgeError {
   if (
@@ -48,19 +53,39 @@ async function call<T>(
   try {
     // A user may leave the native save dialog open beyond the normal IPC timeout.
     if (command === "export_recent_logs") return await invoke<T>(command, args);
+    const isWait =
+      command === "managed_call" &&
+      args &&
+      args.operation === "threads.wait";
+    const readOnly =
+      command.startsWith("get_") ||
+      command === "refresh_agents" ||
+      (command === "managed_call" &&
+        typeof args?.operation === "string" &&
+        [
+          "environment.describe",
+          "projects.list",
+          "threads.list",
+          "threads.snapshot",
+          "threads.wait",
+          "threads.history",
+          "directories.list",
+          "agents.models",
+          "git.branches",
+        ].includes(args.operation));
+    const timeout = isWait ? 60_000 : 30_000;
     return await Promise.race([
       invoke<T>(command, args),
       new Promise<never>((_, reject) => {
         timer = setTimeout(
           () =>
             reject({
-              code:
-                command.startsWith("get_") || command === "refresh_agents"
-                  ? "timeout"
-                  : "outcome_unknown",
-              message: "操作超时，结果尚不确定。请刷新状态后再决定是否重试。",
+              code: readOnly ? "timeout" : "outcome_unknown",
+              message: readOnly
+                ? "读取本机状态超时，请重试。"
+                : "操作超时，结果尚不确定。请刷新状态后再决定是否重试。",
             } satisfies BridgeError),
-          30_000,
+          timeout,
         );
       }),
     ]);
@@ -72,7 +97,21 @@ async function call<T>(
 }
 
 export const bridge = {
-  managedEnvironment: () => call<{ capabilities: string[] }>("managed_call", { operation: "environment.describe", request: {} }),
+  managedEnvironment: () => call<{ environment_id?: string; capabilities: string[] }>("managed_call", { operation: "environment.describe", request: {} }),
+  localListDirectory: (path: string) => call<RemoteDirectoryListing>("managed_call", { operation: "directories.list", request: { path } }),
+  localCreateDirectory: (parent: string, name: string) => call<RemoteDirectoryListing>("managed_call", { operation: "directories.create", request: { parent, name } }),
+  localAgentModels: (agentId: string) => call<AgentModel[]>("managed_call", { operation: "agents.models", request: { agent_id: agentId } }),
+  localGitBranches: (path: string) => call<GitBranchInfo>("managed_call", { operation: "git.branches", request: { path } }),
+  openWorkspace: (
+    deviceId?: string | null,
+    projectId?: string | null,
+    threadId?: string | null,
+  ) =>
+    call<void>("open_workspace", {
+      deviceId: deviceId ?? null,
+      projectId: projectId ?? null,
+      threadId: threadId ?? null,
+    }),
   managedProjects: () => call<ManagedProject[]>("managed_call", { operation: "projects.list", request: {} }),
   managedCreateProject: (commandId: string, path: string, name: string) => call<ManagedProject>("managed_call", { operation: "projects.create", request: { command_id: commandId, path, name } }),
   managedShareProject: (projectId: string, deviceId: string) => call<void>("managed_call", { operation: "projects.share", request: { project_id: projectId, device_id: deviceId } }),
@@ -81,8 +120,26 @@ export const bridge = {
   managedSnapshot: (threadId: string) => call<ThreadSnapshot>("managed_call", { operation: "threads.snapshot", request: { thread_id: threadId } }),
   managedWait: (environmentId: string, threadId: string, afterSequence: string) => call<ThreadReplay>("managed_call", { operation: "threads.wait", request: { environment_id: environmentId, thread_id: threadId, after_sequence: afterSequence } }),
   managedHistory: (threadId: string, beforeId: string | null) => call<ThreadHistory>("managed_call", { operation: "threads.history", request: { thread_id: threadId, before_id: beforeId } }),
-  managedSend: (commandId: string, threadId: string, clientMessageId: string, text: string, expectedRevision: string) => call<unknown>("managed_call", { operation: "threads.send", request: { command_id: commandId, thread_id: threadId, client_message_id: clientMessageId, text, expected_revision: expectedRevision } }),
+  managedSend: (
+    commandId: string,
+    threadId: string,
+    clientMessageId: string,
+    text: string,
+    expectedRevision: string,
+    images?: string[],
+  ) => call<unknown>("managed_call", {
+    operation: "threads.send",
+    request: {
+      command_id: commandId,
+      thread_id: threadId,
+      client_message_id: clientMessageId,
+      text,
+      expected_revision: expectedRevision,
+      ...(images?.length ? { images } : {}),
+    },
+  }),
   managedProviderSet: (commandId: string, threadId: string, providerId: string, model: string | null, expectedRevision: string) => call<ManagedThread>("managed_call", { operation: "threads.provider.set", request: { command_id: commandId, thread_id: threadId, provider_id: providerId, model, expected_revision: expectedRevision } }),
+  managedModelSet: (commandId: string, threadId: string, model: string | null, expectedRevision: string) => call<ManagedThread>("managed_call", { operation: "threads.model.set", request: { command_id: commandId, thread_id: threadId, model, expected_revision: expectedRevision } }),
   managedInterrupt: (commandId: string, threadId: string) => call<unknown>("managed_call", { operation: "threads.interrupt", request: { command_id: commandId, thread_id: threadId } }),
   managedApproval: (commandId: string, threadId: string, approvalId: string, approved: boolean) => call<unknown>("managed_call", { operation: "threads.approval", request: { command_id: commandId, thread_id: threadId, approval_id: approvalId, approved } }),
   updateStatus: () => call<UpdateStatus>("get_update_status"),

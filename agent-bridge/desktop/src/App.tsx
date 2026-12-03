@@ -2,6 +2,7 @@ import arclinkIcon from "./assets/arclink-icon.svg";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { bridge, normalizeError, type Bridge } from "./bridge";
 import type { ControllerBridge } from "./controllerBridge";
+import { LOCAL_DEVICE_ID } from "./workspaceBridge";
 import { useSnapshot } from "./hooks/useSnapshot";
 import { useUpdate } from "./hooks/useUpdate";
 import { UpdatePanel } from "./components/UpdatePanel";
@@ -11,6 +12,7 @@ import { Icon } from "./components/Icons";
 import { AgentList } from "./components/AgentList";
 import { ConsoleView } from "./components/ConsoleView";
 import {
+  classifyPairedDevice,
   ConfirmDialog,
   EmptyState,
   ErrorBanner,
@@ -18,6 +20,7 @@ import {
 } from "./components/Common";
 import { PairingPanel, type PairingHandle } from "./components/PairingPanel";
 import { LogsPanel } from "./components/LogsPanel";
+import { RemoteDevicesSection } from "./components/RemoteDevicesSection";
 import { SettingsPanel } from "./components/SettingsPanel";
 import { ManagedWorkspace } from "./components/ManagedWorkspace";
 
@@ -47,6 +50,7 @@ export function App({
   const [revoke, setRevoke] = useState<PairedDevice | null>(null);
   const [exit, setExit] = useState(false);
   const [confirmUpdate, setConfirmUpdate] = useState(false);
+  const [remoteCount, setRemoteCount] = useState(0);
   const update = useUpdate(api, preview);
   const cancelUpdate = useCallback(() => setConfirmUpdate(false), []);
   const openSettings = useCallback(() => {
@@ -143,6 +147,11 @@ export function App({
       : network?.state === "starting"
         ? "连接中"
         : "未连接";
+  const totalDevicesCount = (snapshot?.devices.length ?? 0) + remoteCount;
+  const readyAgentsCount =
+    snapshot?.agents.filter((a) =>
+      ["available", "running"].includes(a.status),
+    ).length ?? 0;
   const mainView = !pairing && !settings && !logs;
   return (
     <main className="shell">
@@ -177,7 +186,7 @@ export function App({
                 {logs
                   ? "运行日志"
                   : pairing
-                    ? "配对新设备"
+                    ? "配对与连接"
                     : settings
                       ? "设置"
                       : "ArcLink"}
@@ -207,24 +216,29 @@ export function App({
           )}
         </div>
         {mainView && (
-          <>
-            <nav className="view-tabs" aria-label="面板视图">
-              {(["devices", "agents", "console"] as const).map((value) => (
+          <nav className="view-tabs" aria-label="面板视图">
+            {(["devices", "agents"] as const).map((value) => {
+              const count =
+                value === "devices" ? totalDevicesCount : readyAgentsCount;
+              return (
                 <button
                   key={value}
                   className={`view-tab ${tab === value ? "active" : ""}`}
                   aria-current={tab === value ? "page" : undefined}
                   onClick={() => setTab(value)}
                 >
-                  {value === "devices"
-                    ? "设备"
-                    : value === "console"
-                      ? "控制台"
-                      : "Agent"}
+                  <Icon
+                    name={value === "devices" ? "laptop" : "terminal"}
+                    size={13}
+                  />
+                  <span>{value === "devices" ? "设备" : "Agent"}</span>
+                  {count > 0 && (
+                    <span className="tab-count subtle-count">{count}</span>
+                  )}
                 </button>
-              ))}
-            </nav>
-          </>
+              );
+            })}
+          </nav>
         )}
       </header>
       <div
@@ -265,6 +279,7 @@ export function App({
             <PairingPanel
               ref={pairingRef}
               api={api}
+              controllerApi={controllerApi}
               snapshot={snapshot}
               onFinished={finishPairing}
               onBusyChange={setPairingBusy}
@@ -332,38 +347,51 @@ export function App({
                         </button>
                       </div>
                       <div className="device-list">
-                        {snapshot.devices.map((device) => (
-                          <div className="device-card" key={device.device_id}>
-                            <span className="device-icon">
-                              <Icon name="phone" />
-                            </span>
-                            <div className="device-info">
-                              <div className="name" title={device.name}>
-                                {device.name}
+                        {snapshot.devices.map((device) => {
+                          const deviceMeta = classifyPairedDevice(device.name);
+                          return (
+                            <div className="device-card" key={device.device_id}>
+                              <span
+                                className={`device-icon ${deviceMeta.kind}`}
+                                title={deviceMeta.label}
+                              >
+                                <Icon name={deviceMeta.icon} />
+                              </span>
+                              <div className="device-info">
+                                <div className="device-name-row">
+                                  <div className="name" title={device.name}>
+                                    {device.name}
+                                  </div>
+                                  <span
+                                    className={`device-kind-tag ${deviceMeta.kind}`}
+                                  >
+                                    {deviceMeta.label}
+                                  </span>
+                                </div>
+                                <div className="device-meta">
+                                  <span
+                                    className={`status-dot ${device.connection === "online" ? "online" : "offline"}`}
+                                  />
+                                  {device.connection === "online"
+                                    ? device.path_kind === "direct"
+                                      ? "直连"
+                                      : device.path_kind === "relay"
+                                        ? "中继"
+                                        : "在线"
+                                    : "离线"}{" "}
+                                  · {relativeTime(device.last_seen)}
+                                </div>
                               </div>
-                              <div className="device-meta">
-                                <span
-                                  className={`status-dot ${device.connection === "online" ? "online" : "offline"}`}
-                                />
-                                {device.connection === "online"
-                                  ? device.path_kind === "direct"
-                                    ? "直连"
-                                    : device.path_kind === "relay"
-                                      ? "中继"
-                                      : "在线"
-                                  : "离线"}{" "}
-                                · {relativeTime(device.last_seen)}
-                              </div>
+                              <button
+                                className="icon-button revoke-button"
+                                aria-label={`撤销 ${device.name} 的访问`}
+                                onClick={() => setRevoke(device)}
+                              >
+                                <Icon name="close" size={13} />
+                              </button>
                             </div>
-                            <button
-                              className="icon-button revoke-button"
-                              aria-label={`撤销 ${device.name} 的访问`}
-                              onClick={() => setRevoke(device)}
-                            >
-                              <Icon name="close" size={13} />
-                            </button>
-                          </div>
-                        ))}
+                          );
+                        })}
                       </div>
                     </>
                   ) : (
@@ -382,23 +410,72 @@ export function App({
                   )}
                 </section>
               )}
+              {tab === "devices" && (
+                <RemoteDevicesSection
+                  api={controllerApi}
+                  onCountChange={setRemoteCount}
+                />
+              )}
               {tab === "agents" && (
-                <section className="panel">
-                  <div className="section-head">
-                    <h2>已发现 Agent</h2>
-                    <button
-                      className="text-button"
-                      disabled={!!busy}
-                      onClick={() => void action("refresh", api.refreshAgents)}
-                    >
-                      {busy === "refresh" ? "检测中…" : "刷新"}
-                    </button>
-                  </div>
-                  <AgentList agents={snapshot.agents} />
-                  <p className="section-note">
-                    仅经过协议验证的版本可接受远程控制。
-                  </p>
-                </section>
+                <>
+                  <section className="panel">
+                    <div className="section-head">
+                      <h2>已发现 Agent</h2>
+                      <button
+                        className="text-button"
+                        disabled={!!busy}
+                        onClick={() => void action("refresh", api.refreshAgents)}
+                      >
+                        {busy === "refresh" ? "检测中…" : "刷新"}
+                      </button>
+                    </div>
+                    <AgentList agents={snapshot.agents} />
+                    <p className="section-note">
+                      仅经过协议验证的版本可接受远程控制。
+                    </p>
+                  </section>
+                  {processes.length > 0 && (
+                    <section className="panel">
+                      <div className="section-head">
+                        <h2>活跃进程</h2>
+                        <span className="subtle">{processes.length} 个运行中</span>
+                      </div>
+                      <div className="process-list">
+                        {processes.map((process) => (
+                          <div
+                            className="process-card"
+                            key={`${process.process_id}:${process.generation}`}
+                          >
+                            <div className="process-top">
+                              <span className="name">
+                                {snapshot.agents.find(
+                                  (agent) => agent.id === process.agent_id,
+                                )?.name ?? process.agent_id}
+                              </span>
+                              <code>PID {process.pid ?? "—"}</code>
+                            </div>
+                            <div className="process-meta">
+                              <span className="status-dot online" />
+                              {process.state === "running"
+                                ? "进程运行中"
+                                : process.state === "stopping"
+                                  ? "正在停止"
+                                  : "正在启动"}
+                            </div>
+                            <p className="subtle">
+                              由{" "}
+                              {snapshot.devices.find(
+                                (device) =>
+                                  device.device_id === process.owner_device_id,
+                              )?.name ?? "已授权设备"}{" "}
+                              启动
+                            </p>
+                          </div>
+                        ))}
+                      </div>
+                    </section>
+                  )}
+                </>
               )}
               {tab === "devices" && !snapshot.devices.length && (
                 <section className="panel">
@@ -478,10 +555,20 @@ export function App({
       </div>
       {mainView && (
         <footer className="panel footer">
-          <span className="footer-label">
-            <Icon name="terminal" size={12} />
-            agentd · {running ? "本机服务已启动" : "等待启动"}
-          </span>
+          <button
+            type="button"
+            className="text-button footer-workspace-btn"
+            aria-label="打开工作台"
+            title="打开本机与远程工作台"
+            onClick={() =>
+              void api
+                .openWorkspace(tab === "console" ? null : LOCAL_DEVICE_ID)
+                .catch((cause) => setError(normalizeError(cause)))
+            }
+          >
+            <Icon name="external" size={12} />
+            打开工作台
+          </button>
           <button
             className="text-button"
             disabled={!!busy}

@@ -6,11 +6,33 @@ import {
   useRef,
   useState,
 } from "react";
+import { isTauri } from "@tauri-apps/api/core";
 import QRCode from "qrcode";
 import { normalizeError, type Bridge } from "../bridge";
+import { controllerBridge, type ControllerBridge } from "../controllerBridge";
 import type { BridgeError, PairSession, Snapshot } from "../types";
-import { ErrorBanner } from "./Common";
+import { classifyPairedDevice, ErrorBanner } from "./Common";
 import { Icon } from "./Icons";
+
+function formatPairCode(raw: string): string {
+  const clean = raw
+    .toUpperCase()
+    .replace(/[^A-Z0-9]/g, "")
+    .slice(0, 6);
+  return clean.length > 3 ? `${clean.slice(0, 3)}-${clean.slice(3)}` : clean;
+}
+
+function remoteErrorMessage(error: unknown): string {
+  if (
+    typeof error === "object" &&
+    error !== null &&
+    "message" in error &&
+    typeof error.message === "string"
+  ) {
+    return error.message;
+  }
+  return typeof error === "string" ? error : "连接失败，请检查配对码后重试。";
+}
 
 const permissionLabels: Record<string, string> = {
   view: "查看 Agent 和进程",
@@ -26,11 +48,21 @@ export const PairingPanel = forwardRef<
   PairingHandle,
   {
     api: Bridge;
+    controllerApi?: ControllerBridge;
     snapshot: Snapshot | null;
     onFinished: () => void;
     onBusyChange: (busy: boolean) => void;
   }
->(function PairingPanel({ api, snapshot, onFinished, onBusyChange }, ref) {
+>(function PairingPanel(
+  { api, controllerApi, snapshot, onFinished, onBusyChange },
+  ref,
+) {
+  const effectiveController =
+    controllerApi ?? (isTauri() ? controllerBridge : null);
+  const [mode, setMode] = useState<"host" | "remote">("host");
+  const [remotePairText, setRemotePairText] = useState("");
+  const [remotePairBusy, setRemotePairBusy] = useState(false);
+  const [remotePairError, setRemotePairError] = useState<string | null>(null);
   const [session, setSession] = useState<PairSession | null>(null);
   const [qr, setQr] = useState<string | null>(null);
   const [now, setNow] = useState(Date.now());
@@ -48,8 +80,8 @@ export const PairingPanel = forwardRef<
   const closing = useRef(false);
   const operation = useRef(false);
   useEffect(() => {
-    onBusyChange(busy);
-  }, [busy, onBusyChange]);
+    onBusyChange(busy || remotePairBusy);
+  }, [busy, remotePairBusy, onBusyChange]);
   useEffect(() => {
     let live = true;
     invitation.current ??= api.startPairing();
@@ -141,9 +173,59 @@ export const PairingPanel = forwardRef<
       setBusy(false);
     }
   }
+  const remotePairReady =
+    remotePairText.replace(/[^A-Z0-9]/g, "").length === 6;
+
+  async function handleRemotePair() {
+    if (!effectiveController || remotePairBusy || !remotePairReady) return;
+    setRemotePairBusy(true);
+    setRemotePairError(null);
+    try {
+      await effectiveController.pairByCode(remotePairText.trim());
+      if (session) {
+        void api.cancelPairing(session.session_id).catch(() => {});
+      }
+      setRemotePairText("");
+      finish();
+    } catch (cause) {
+      setRemotePairError(remoteErrorMessage(cause));
+    } finally {
+      setRemotePairBusy(false);
+    }
+  }
+
   return (
     <div className="pairing-content">
-      {error && <ErrorBanner error={error} />}
+      {effectiveController && !request && state?.state !== "approved" && (
+        <div
+          className="view-tabs pairing-mode-tabs"
+          role="tablist"
+          aria-label="配对方向"
+        >
+          <button
+            type="button"
+            role="tab"
+            aria-selected={mode === "host"}
+            className={`view-tab ${mode === "host" ? "active" : ""}`}
+            onClick={() => setMode("host")}
+          >
+            配对本机
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={mode === "remote"}
+            className={`view-tab ${mode === "remote" ? "active" : ""}`}
+            onClick={() => {
+              setMode("remote");
+              setRemotePairError(null);
+            }}
+          >
+            连接远程
+          </button>
+        </div>
+      )}
+      {mode === "host" && error && <ErrorBanner error={error} />}
       {state?.state === "approved" ? (
         <div className="pair-success">
           <Icon name="check" size={36} />
@@ -154,10 +236,12 @@ export const PairingPanel = forwardRef<
         <>
           <div className="pair-device">
             <span className="device-icon">
-              <Icon name="phone" size={22} />
+              <Icon name={classifyPairedDevice(request.name).icon} size={22} />
             </span>
             <h2>{request.name}</h2>
-            <p>请求连接这台主机</p>
+            <p>
+              {classifyPairedDevice(request.name).label}请求连接这台主机
+            </p>
           </div>
           <code className="endpoint">{request.device_id}</code>
           <div className="permission-list">
@@ -206,6 +290,39 @@ export const PairingPanel = forwardRef<
             </button>
           </div>
         </>
+      ) : mode === "remote" && effectiveController ? (
+        <div className="pairing-remote-form">
+          <p className="pairing-hint">
+            在另一台 Mac 点击「生成配对码」，输入 6 位配对码即可连接
+          </p>
+          <input
+            aria-label="输入 6 位配对码"
+            className="console-pair-code-input"
+            placeholder="ABC-123"
+            value={remotePairText}
+            onChange={(e) => setRemotePairText(formatPairCode(e.target.value))}
+            maxLength={7}
+            autoComplete="off"
+            spellCheck={false}
+            onKeyDown={(e) => {
+              if (e.key === "Enter") void handleRemotePair();
+            }}
+          />
+          {remotePairError && (
+            <div className="console-inline-error" role="alert">
+              <Icon name="alert" size={13} />
+              <span>{remotePairError}</span>
+            </div>
+          )}
+          <button
+            type="button"
+            className="button primary full"
+            disabled={remotePairBusy || !remotePairReady}
+            onClick={() => void handleRemotePair()}
+          >
+            {remotePairBusy ? "连接中…" : "连接远程 Mac"}
+          </button>
+        </div>
       ) : (
         <>
           <div className="qr-frame">
@@ -227,49 +344,39 @@ export const PairingPanel = forwardRef<
               {Math.floor(seconds / 60)}:{String(seconds % 60).padStart(2, "0")}
             </strong>
           </div>
-          <p className="pairing-hint">使用兼容的 ArcLink 客户端扫描</p>
-          {session && seconds > 0 && (
-            <button
-              className="button secondary full"
-              onClick={() => {
-                void navigator.clipboard.writeText(session.qr_payload);
-              }}
-            >
-              复制邀请 JSON（用于桌面端配对）
-            </button>
-          )}
-          {session && seconds > 0 && (
-            <button
-              className="button primary full"
-              disabled={codeLoading || !!pairCode}
-              onClick={() => {
-                setCodeLoading(true);
-                void api.publishPairCode()
-                  .then((result) => { setPairCode(result.code); })
-                  .catch((cause) => { setError(normalizeError(cause)); })
-                  .finally(() => { setCodeLoading(false); });
-              }}
-            >
-              {codeLoading ? "生成中…" : pairCode ? `配对码: ${pairCode}` : "生成配对码"}
-            </button>
-          )}
+          <p className="pairing-hint">手机使用 ArcLink 扫描，或生成配对码给其他 Mac</p>
           {pairCode && (
             <div className="pair-code-display">
               <span className="pair-code">{pairCode}</span>
-              <p className="subtle centered">在另一台 Mac 的控制台输入此码即可配对，2 分钟有效</p>
+              <p className="subtle centered">在另一台 Mac 选择「连接远程」输入此码即可，2 分钟有效</p>
             </div>
           )}
+          <div className="pairing-actions-row">
+            <button
+              className="button secondary"
+              disabled={busy}
+              onClick={() => void cancel()}
+            >
+              取消配对
+            </button>
+            {session && seconds > 0 && (
+              <button
+                className="button primary"
+                disabled={codeLoading || !!pairCode}
+                onClick={() => {
+                  setCodeLoading(true);
+                  void api.publishPairCode()
+                    .then((result) => { setPairCode(result.code); })
+                    .catch((cause) => { setError(normalizeError(cause)); })
+                    .finally(() => { setCodeLoading(false); });
+                }}
+              >
+                {codeLoading ? "生成中…" : pairCode ? `配对码: ${pairCode}` : "生成配对码"}
+              </button>
+            )}
+          </div>
           <p className="subtle centered">扫描后仍需在这台主机确认授权</p>
         </>
-      )}
-      {state?.state !== "approved" && (
-        <button
-          className="button secondary full"
-          disabled={busy}
-          onClick={() => void cancel()}
-        >
-          取消配对
-        </button>
       )}
     </div>
   );

@@ -3,6 +3,7 @@
 use abp_protocol::{self as wire, Frame, PairRequest};
 use abp_test_harness::Peer;
 use agent_adapters::AdapterSpec;
+use agent_bridge_client::{BridgeConnection, ConnectionState, PeerNetworkConfig};
 use agentd::{network::NetworkServer, Daemon};
 use iroh::SecretKey;
 use serde_json::{json, Value};
@@ -42,8 +43,12 @@ for line in sys.stdin:
     elif method == "turn/start":
         count += 1
         active = "turn-" + str(count)
-        text = message["params"]["input"][0]["text"]
+        content = message["params"]["input"]
+        text = "".join(item["text"] for item in content if item["type"] == "text")
         with open("sent-messages.log","a") as log: log.write(text+"\n")
+        images = [item["url"] for item in content if item["type"] == "image"]
+        if images:
+            with open("sent-images.jsonl","a") as log: log.write(json.dumps(images)+"\n")
         with open("session-ids.log","a") as log: log.write(native+"\n")
         emit({"id":message["id"],"result":{"turn":{"id":active}}})
         notify("turn/started", {"turn":{"id":active}})
@@ -222,6 +227,81 @@ async fn run_status(peer: &Peer, thread: &Value, status: &str) -> Value {
 #[tokio::test]
 async fn phone_desktop_share_durable_execution_approval_and_recovery() {
     check_shared_execution("codex").await;
+}
+
+#[tokio::test]
+async fn desktop_client_sends_managed_attachments_over_iroh() {
+    use std::{io::Write, os::unix::fs::OpenOptionsExt};
+
+    let fixture = Fixture::new("codex").await;
+    let key = SecretKey::generate();
+    let peer = fixture.pair(key.clone(), "Desktop controller").await;
+    let address = fixture.server.endpoint().addr();
+    let key_path = fixture.dir.path().join("controller.key");
+    let mut key_file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&key_path)
+        .unwrap();
+    let encoded_key: String = key.to_bytes().iter().map(|byte| format!("{byte:02x}")).collect();
+    key_file.write_all(encoded_key.as_bytes()).unwrap();
+    drop(key_file);
+
+    let client = BridgeConnection::with_network(
+        key_path.to_string_lossy().into_owned(),
+        fixture.server.endpoint().id().to_string(),
+        PeerNetworkConfig {
+            relay_url: None,
+            relay_access_key: None,
+            direct_addresses: address.ip_addrs().map(ToString::to_string).collect(),
+        },
+    )
+    .unwrap();
+    assert_eq!(client.connect().await, ConnectionState::Connected);
+    assert!(client
+        .describe_environment()
+        .await
+        .unwrap()
+        .capabilities
+        .iter()
+        .any(|value| value == "managed_image_attachments_v1"));
+    let project = client
+        .create_managed_project(
+            "create-attachment-project".into(),
+            fixture.dir.path().to_string_lossy().into_owned(),
+            "Attachment intake".into(),
+        )
+        .await
+        .unwrap();
+    let thread = client
+        .create_managed_thread("create-attachment-thread".into(), project.id, "codex".into(), "Media".into())
+        .await
+        .unwrap();
+    let jpeg = include_str!("../../../fixtures/managed-attachment-probe.jpg.b64").trim();
+    let attachment = "[附件: notes.txt]\n```\nUTF-8 文本\n```";
+    let message_id = "attachment-msg";
+    let send = || client.send_managed_thread_with_images(
+        "send-attachments".into(),
+        thread.id.clone(),
+        message_id.into(),
+        attachment.into(),
+        Some(thread.revision.clone()),
+        vec![jpeg.into()],
+    );
+    let receipt = send().await.unwrap();
+    assert_eq!(send().await.unwrap(), receipt);
+    let state = run_status(&peer, &json!({"id": thread.id}), "completed").await;
+    assert_eq!(state["messages"][0]["client_message_id"], message_id);
+    assert_eq!(state["messages"][0]["content"]["images"], json!([jpeg]));
+    assert_eq!(state["messages"][0]["content"]["text"], attachment);
+    assert_eq!(state["messages"].as_array().unwrap().len(), 2);
+    let image_log = std::fs::read_to_string(fixture.dir.path().join("sent-images.jsonl")).unwrap();
+    let image_payload: Value = serde_json::from_str(image_log.trim()).unwrap();
+    assert_eq!(image_payload, json!([format!("data:image/jpeg;base64,{jpeg}")]));
+    let text_log = std::fs::read_to_string(fixture.dir.path().join("sent-messages.log")).unwrap();
+    assert_eq!(text_log.trim_end(), attachment);
+    client.disconnect().await;
 }
 
 #[tokio::test]

@@ -5,12 +5,12 @@
 //! takes a `device_id` and looks up the live `BridgeConnection`.
 
 use super::{
+    ControllerState,
     io_relay::{IoHandles, IoRelay},
     registry::{self, RemoteDevice},
-    ControllerState,
 };
 use agent_bridge_client::{BridgeConnection, ConnectionState};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::sync::Arc;
 use tauri::{AppHandle, Emitter, Manager};
@@ -188,10 +188,18 @@ pub async fn controller_pair(app: AppHandle, invitation: String) -> Result<Contr
         ));
     }
     let key_path = state.key_path.to_string_lossy().to_string();
+    let local_relay = super::load_local_relay(&app).await;
+    let effective_pair_key = relay_access_key.clone().or_else(|| {
+        local_relay.as_ref().and_then(|local| {
+            super::canonical_relay_matches(relay_url.as_deref(), local.hints.relay_url.as_deref())
+                .then(|| local.relay_access_key.clone())
+                .flatten()
+        })
+    });
 
     let network_config = agent_bridge_client::PeerNetworkConfig {
         relay_url: relay_url.clone(),
-        relay_access_key: relay_access_key.clone(),
+        relay_access_key: effective_pair_key.clone(),
         direct_addresses: direct_addresses.clone(),
     };
 
@@ -221,10 +229,10 @@ pub async fn controller_pair(app: AppHandle, invitation: String) -> Result<Contr
     // Store credential in Keychain.
     let cred_ref = format!(
         "{}:{}",
-        registry::credential_ref(&outcome.device_id),
+        registry::credential_ref(&endpoint_id),
         uuid::Uuid::new_v4()
     );
-    if let Some(key) = &relay_access_key {
+    if let Some(key) = &effective_pair_key {
         tokio::task::spawn_blocking({
             let cred_ref = cred_ref.clone();
             let key = key.clone();
@@ -235,9 +243,9 @@ pub async fn controller_pair(app: AppHandle, invitation: String) -> Result<Contr
         .map_err(ControllerError::from)?;
     }
 
-    // Register device.
+    // Register or refresh device in place so re-pairing updates relay/direct hints.
     let device = RemoteDevice {
-        device_id: outcome.device_id.clone(),
+        device_id: endpoint_id.clone(),
         endpoint_id,
         name: device_name.clone(),
         relay_url: relay_url.clone(),
@@ -248,23 +256,23 @@ pub async fn controller_pair(app: AppHandle, invitation: String) -> Result<Contr
     };
     let saved = state.registry.lock().await.add(device.clone());
     if let Err(error) = saved {
-        // This staged reference belongs only to this attempt, never an existing device.
-        if relay_access_key.is_some() {
+        if effective_pair_key.is_some() {
             let _ =
                 tokio::task::spawn_blocking(move || registry::remove_credential(&cred_ref)).await;
         }
         return Err(ControllerError::from(error));
     }
 
-    // Start connecting.
+    // Start (or replace) live connection with refreshed network hints.
     {
         let mut pool = state.pool.lock().await;
-        pool.add(
+        pool.replace(
             device.clone(),
             &key_path,
-            relay_access_key.as_deref(),
+            effective_pair_key.as_deref(),
             app.clone(),
-        );
+        )
+        .await?;
     }
 
     Ok(ControllerDevice {
@@ -308,6 +316,185 @@ pub async fn controller_rename_device(
     reg.rename(&device_id, name).map_err(ControllerError::from)
 }
 
+#[derive(Deserialize)]
+pub struct DeviceRelayUpdate {
+    /// Target HTTPS relay URL; None or empty resets to default/public relay.
+    pub relay_url: Option<String>,
+    /// None keeps the existing saved key (when keeping the same relay URL);
+    /// Some("") clears it; Some(key) saves a new access key in Keychain.
+    pub relay_access_key: Option<String>,
+    /// When true, copy this desktop's enabled private relay URL & access key.
+    #[serde(default)]
+    pub use_local_relay: bool,
+}
+
+#[tauri::command]
+pub async fn controller_update_device_relay(
+    app: AppHandle,
+    device_id: String,
+    update: DeviceRelayUpdate,
+) -> Result<ControllerDevice> {
+    let state = app.state::<ControllerState>();
+    let existing = {
+        let reg = state.registry.lock().await;
+        reg.get(&device_id)
+            .cloned()
+            .ok_or_else(|| ControllerError {
+                code: "device_not_found".into(),
+                message: "设备未找到。".into(),
+            })?
+    };
+
+    let local_relay = super::load_local_relay(&app).await;
+    let explicit_key_clear = !update.use_local_relay
+        && matches!(update.relay_access_key.as_deref(), Some(k) if k.trim().is_empty());
+
+    let (validated_url, validated_key) = if update.use_local_relay {
+        let Some(local) = local_relay.as_ref() else {
+            return Err(ControllerError {
+                code: "local_relay_disabled".into(),
+                message: "本机尚未启用私有中继，请先在「设置 → 连接」中开启并保存。".into(),
+            });
+        };
+        (
+            local.hints.relay_url.clone(),
+            local.relay_access_key.clone(),
+        )
+    } else {
+        let raw_url = update
+            .relay_url
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let raw_key = match &raw_url {
+            None => match update.relay_access_key.as_deref() {
+                Some(k) if !k.trim().is_empty() => {
+                    return Err(ControllerError {
+                        code: "invalid_network".into(),
+                        message: "填写访问密钥时必须同时提供有效的 HTTPS 中继地址。".into(),
+                    });
+                }
+                _ => None,
+            },
+            Some(url) => match update.relay_access_key {
+                Some(k) if k.trim().is_empty() => None,
+                Some(k) => Some(k),
+                None => {
+                    if super::canonical_relay_matches(
+                        existing.relay_url.as_deref(),
+                        Some(url.as_str()),
+                    ) {
+                        let cred_ref = existing.credential_ref.clone();
+                        tokio::task::spawn_blocking(move || registry::load_credential(&cred_ref))
+                            .await
+                            .map_err(|_| ControllerError::from("凭证读取失败。".to_string()))?
+                            .map_err(ControllerError::from)?
+                    } else {
+                        None
+                    }
+                }
+            },
+        };
+        let validated = bridge_network::PeerNetwork {
+            hints: bridge_network::AddressHints {
+                relay_url: raw_url,
+                direct_addresses: vec![],
+            },
+            relay_access_key: raw_key,
+        }
+        .validate()
+        .map_err(|_| ControllerError {
+            code: "invalid_network".into(),
+            message: "请输入有效的 HTTPS 中继地址与访问密钥。".into(),
+        })?;
+        (validated.hints.relay_url, validated.relay_access_key)
+    };
+
+    let new_cred_ref = format!(
+        "{}:{}",
+        registry::credential_ref(&existing.device_id),
+        uuid::Uuid::new_v4()
+    );
+    if let Some(key) = &validated_key {
+        tokio::task::spawn_blocking({
+            let cred_ref = new_cred_ref.clone();
+            let key = key.clone();
+            move || registry::store_credential(&cred_ref, &key)
+        })
+        .await
+        .map_err(|_| ControllerError::from("凭证存储失败。".to_string()))?
+        .map_err(ControllerError::from)?;
+    }
+
+    let (updated, retire_old) = {
+        let mut registry = state.registry.lock().await;
+        let updated =
+            registry.update_relay(&device_id, &existing, validated_url, new_cred_ref.clone());
+        let retire_old =
+            updated.is_ok() && !registry.credential_ref_in_use(&existing.credential_ref);
+        (updated, retire_old)
+    };
+    let updated = match updated {
+        Ok(device) => device,
+        Err(error) => {
+            if validated_key.is_some() {
+                let _ =
+                    tokio::task::spawn_blocking(move || registry::remove_credential(&new_cred_ref))
+                        .await;
+            }
+            return Err(ControllerError::from(error));
+        }
+    };
+    if retire_old {
+        let _ = tokio::task::spawn_blocking(move || {
+            registry::remove_credential(&existing.credential_ref)
+        })
+        .await;
+    }
+
+    let effective_key = if validated_key.is_some() || explicit_key_clear {
+        validated_key
+    } else {
+        local_relay.as_ref().and_then(|local| {
+            super::canonical_relay_matches(
+                updated.relay_url.as_deref(),
+                local.hints.relay_url.as_deref(),
+            )
+            .then(|| local.relay_access_key.clone())
+            .flatten()
+        })
+    };
+
+    log::info!(
+        "Controller: updated relay for {} ({}) -> {}",
+        updated.name,
+        updated.device_id,
+        updated.relay_url.as_deref().unwrap_or("default/public")
+    );
+
+    let key_path = state.key_path.to_string_lossy().to_string();
+    {
+        let mut pool = state.pool.lock().await;
+        pool.replace(
+            updated.clone(),
+            &key_path,
+            effective_key.as_deref(),
+            app.clone(),
+        )
+        .await?;
+    }
+
+    Ok(ControllerDevice {
+        device_id: updated.device_id,
+        endpoint_id: updated.endpoint_id,
+        name: updated.name,
+        relay_url: updated.relay_url,
+        paired_at: updated.paired_at,
+        last_seen: updated.last_seen,
+        state: "connecting".into(),
+        path_kind: None,
+    })
+}
+
 #[tauri::command]
 pub async fn controller_connect(app: AppHandle, device_id: String) -> Result<()> {
     let state = app.state::<ControllerState>();
@@ -320,17 +507,14 @@ pub async fn controller_connect(app: AppHandle, device_id: String) -> Result<()>
                 message: "设备未找到。".into(),
             })?
     };
-    let credential = tokio::task::spawn_blocking({
-        let cred_ref = device.credential_ref.clone();
-        move || registry::load_credential(&cred_ref)
-    })
-    .await
-    .map_err(|_| ControllerError::from("凭证读取失败。".to_string()))?
-    .map_err(ControllerError::from)?;
+    let local_relay = super::load_local_relay(&app).await;
+    let credential = super::resolve_device_credential(&device, local_relay.as_ref())
+        .await
+        .map_err(ControllerError::from)?;
 
     let key_path = state.key_path.to_string_lossy().to_string();
     let mut pool = state.pool.lock().await;
-    pool.add(device, &key_path, credential.as_deref(), app.clone());
+    pool.add(device, &key_path, credential.as_deref(), app.clone())?;
     Ok(())
 }
 
@@ -538,15 +722,17 @@ pub async fn controller_thread_send(
     client_message_id: String,
     text: String,
     expected_revision: String,
+    images: Option<Vec<String>>,
 ) -> Result<Value> {
     let c = conn_async(&app, &device_id).await?;
     let result = c
-        .send_managed_thread(
+        .send_managed_thread_with_images(
             command_id,
             thread_id,
             client_message_id,
             text,
             Some(expected_revision),
+            images.unwrap_or_default(),
         )
         .await?;
     Ok(serde_json::to_value(result).unwrap_or(Value::Null))

@@ -2,10 +2,13 @@ mod commands;
 mod controller;
 mod diagnostics;
 mod keep_awake;
+mod native_browser;
 mod network_settings;
 mod runtime;
 mod tray;
 mod updater;
+mod voice_input;
+mod workspace_terminal;
 
 use runtime::{initialize, request_shutdown, AppState};
 use tauri::{Manager, RunEvent};
@@ -34,6 +37,7 @@ pub fn run() {
         .manage(updater::UpdateState::default())
         .manage(AppState::default())
         .manage(controller::io_relay::IoHandles::default())
+        .manage(workspace_terminal::WorkspaceTerminals::default())
         .invoke_handler(tauri::generate_handler![
             updater::get_update_status,
             updater::check_for_update,
@@ -60,13 +64,27 @@ pub fn run() {
             keep_awake::set_keep_awake,
             commands::retry_daemon,
             commands::hide_panel,
+            commands::open_workspace,
+            commands::open_new_workspace,
             commands::request_exit,
             commands::publish_pair_code,
+            voice_input::voice_input,
+            native_browser::browser_navigate,
+            native_browser::browser_history,
+            native_browser::browser_set_viewport,
+            native_browser::browser_close_tab,
+            native_browser::browser_status,
+            workspace_terminal::workspace_terminal_open,
+            workspace_terminal::workspace_terminal_read,
+            workspace_terminal::workspace_terminal_write,
+            workspace_terminal::workspace_terminal_resize,
+            workspace_terminal::workspace_terminal_close,
             // Controller commands (remote Mac control)
             controller::commands::controller_list_devices,
             controller::commands::controller_pair,
             controller::commands::controller_remove_device,
             controller::commands::controller_rename_device,
+            controller::commands::controller_update_device_relay,
             controller::commands::controller_connect,
             controller::commands::controller_disconnect,
             controller::commands::controller_system_info,
@@ -123,14 +141,26 @@ pub fn run() {
         })
         .on_window_event(|window, event| match event {
             tauri::WindowEvent::CloseRequested { api, .. } => {
-                api.prevent_close();
-                let _ = window.hide();
+                voice_input::close_window(window.label());
+                window.state::<workspace_terminal::WorkspaceTerminals>().close_window(window.label());
+                if window.label() == "main" || window.label() == "workspace" {
+                    api.prevent_close();
+                    let _ = window.hide();
+                }
+            }
+            tauri::WindowEvent::Destroyed => {
+                native_browser::close_workspace_browser(window.label());
+                voice_input::close_window(window.label());
+                window.state::<workspace_terminal::WorkspaceTerminals>().close_window(window.label());
             }
             _ => {}
         })
         .build(tauri::generate_context!())
         .expect("Could not initialize the desktop shell");
     app.run(|app, event| {
+        if matches!(event, RunEvent::Exit) {
+            voice_input::close_all();
+        }
         if let RunEvent::ExitRequested { api, .. } = event {
             let state = app.state::<AppState>();
             if !state.exit_allowed.load(std::sync::atomic::Ordering::SeqCst) {

@@ -9,7 +9,7 @@ import {
 } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { App } from "./App";
-import { previewBridge } from "./preview";
+import { previewBridge, previewControllerBridge } from "./preview";
 import type { Bridge } from "./bridge";
 import type { PairSession, Snapshot } from "./types";
 
@@ -391,4 +391,89 @@ test("pairing network configuration is automatic without credential entry", asyn
   expect(
     await screen.findByRole("img", { name: "设备配对二维码" }),
   ).toBeVisible();
+});
+
+test("footer workspace button opens local workspace and remote Mac opens its workspace", async () => {
+  const api = previewBridge("normal");
+  const controllerApi = previewControllerBridge("console");
+  api.openWorkspace = vi.fn().mockResolvedValue(undefined);
+  controllerApi.openWorkspace = vi.fn().mockResolvedValue(undefined);
+
+  render(<App api={api} controllerApi={controllerApi} />);
+  await screen.findByText("iPhone 16 Pro");
+
+  // Only 2 navigation tabs: 设备 and Agent
+  const nav = screen.getByRole("navigation", { name: "面板视图" });
+  expect(nav.querySelectorAll("button")).toHaveLength(2);
+
+  // Clicking remote Mac opens its workspace directly
+  await userEvent.click(
+    await screen.findByRole("button", { name: /^Mac Studio（办公室）/ }),
+  );
+  expect(controllerApi.openWorkspace).toHaveBeenCalledWith("preview-mac-1");
+
+  // Clicking bottom-left workspace button opens local workspace
+  await userEvent.click(screen.getByRole("button", { name: "打开工作台" }));
+  expect(api.openWorkspace).toHaveBeenCalledWith("__local__");
+
+  // Switching to Agent tab shows agents and active processes
+  await userEvent.click(screen.getByRole("button", { name: /Agent/ }));
+  expect(screen.getByText("已发现 Agent")).toBeVisible();
+  expect(screen.getByText("活跃进程")).toBeVisible();
+});
+
+test("paired devices distinguish desktop computers from phones and tablets", async () => {
+  const api = previewBridge("normal");
+  const snap = await api.snapshot();
+  snap.devices = [
+    ...snap.devices,
+    {
+      device_id: "peer-mac",
+      name: "ArcLink Desktop",
+      paired_at: new Date().toISOString(),
+      last_seen: new Date().toISOString(),
+      connection: "offline",
+      permissions: ["view"],
+    },
+  ];
+  api.snapshot = async () => snap;
+
+  render(<App api={api} />);
+  expect(await screen.findByText("ArcLink Desktop")).toBeVisible();
+  expect(screen.getByTitle("电脑")).toBeVisible();
+  expect(screen.getByTitle("手机")).toBeVisible();
+  expect(screen.getByTitle("平板")).toBeVisible();
+});
+
+test("devices tab merges pairing into one entry with host-pair and remote-connect tabs", async () => {
+  const api = previewBridge("normal");
+  const controllerApi = previewControllerBridge("console");
+  controllerApi.pairByCode = vi.fn().mockResolvedValue({
+    device_id: "new-mac",
+    name: "MacBook Pro",
+    endpoint_id: "ep-new",
+    relay_url: null,
+    state: "connected",
+  });
+
+  render(<App api={api} controllerApi={controllerApi} />);
+  await screen.findByText("iPhone 16 Pro");
+
+  // Only a single "+ 配对" button exists on the Devices tab
+  const pairButtons = screen.getAllByRole("button", { name: "+ 配对" });
+  expect(pairButtons).toHaveLength(1);
+
+  await userEvent.click(pairButtons[0]);
+  expect(await screen.findByRole("tab", { name: "配对本机" })).toBeVisible();
+  expect(screen.getByRole("tab", { name: "连接远程" })).toBeVisible();
+
+  // Switch to remote connect and submit 6-digit code
+  await userEvent.click(screen.getByRole("tab", { name: "连接远程" }));
+  const input = screen.getByLabelText("输入 6 位配对码");
+  await userEvent.type(input, "abc123");
+  expect(input).toHaveValue("ABC-123");
+  await userEvent.click(screen.getByRole("button", { name: "连接远程 Mac" }));
+
+  expect(controllerApi.pairByCode).toHaveBeenCalledWith("ABC-123");
+  expect(await screen.findByText("iPhone 16 Pro")).toBeVisible();
 });
